@@ -1,5 +1,5 @@
 //! 공통 글자겹침 배치와 반전형의 투명 레이어 합성.
-use super::{HtmlCanvasElement, JsCast, TextRunNode, WebCanvasRenderer};
+use super::{TextRunNode, WebCanvasRenderer};
 use crate::renderer::render_tree::BoundingBox;
 
 impl WebCanvasRenderer {
@@ -26,15 +26,7 @@ impl WebCanvasRenderer {
                 self.render_text_run(&glyph.bbox, &glyph.run);
             }
         } else {
-            let Some(document) = web_sys::window().and_then(|w| w.document()) else {
-                self.ctx.restore();
-                return false;
-            };
-            let Some(canvas) = document
-                .create_element("canvas")
-                .ok()
-                .and_then(|c| c.dyn_into::<HtmlCanvasElement>().ok())
-            else {
+            let Some(canvas) = super::scratch_canvas() else {
                 self.ctx.restore();
                 return false;
             };
@@ -49,7 +41,7 @@ impl WebCanvasRenderer {
             let _ = layer.ctx.scale(scale, scale);
             let _ = layer.ctx.translate(-b.x, -b.y);
             layer.hft_outline_enabled = self.hft_outline_enabled;
-            layer.hft_outline_fonts = self.hft_outline_fonts.take();
+            layer.legacy_font_outlines = self.legacy_font_outlines.take();
             if let Some(border) = &plan.border {
                 layer.render_text_run(&border.bbox, &border.run);
             }
@@ -58,7 +50,7 @@ impl WebCanvasRenderer {
             for glyph in &plan.interior {
                 layer.render_text_run(&glyph.bbox, &glyph.run);
             }
-            self.hft_outline_fonts = layer.hft_outline_fonts.take();
+            self.legacy_font_outlines = layer.legacy_font_outlines.take();
             let _ = self.ctx.draw_image_with_html_canvas_element_and_dw_and_dh(
                 &canvas,
                 b.x,

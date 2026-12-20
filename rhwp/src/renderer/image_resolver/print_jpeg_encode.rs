@@ -11,13 +11,39 @@ use jpeg_encoder::{ChromaSubsamplingMethod, ColorType, Encoder, SamplingFactor};
 use super::{decode_image_with_format_limited, detect_image_mime_type, memoized, Conversion};
 use crate::model::{image::ImageEffect, style::ImageFillMode};
 use crate::paint::{ResolvedImageKind, ResolvedImagePayload};
+use crate::renderer::print_raster::PrintRasterFrame;
 use crate::renderer::render_tree::{BoundingBox, ImageNode};
 
-pub(crate) fn print_jpeg_payload(
-    image: &ImageNode,
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(crate) enum PrintJpegTransfer {
+    Direct,
+    PaletteQuality,
+    Rgb555,
+}
+
+struct PrintJpegPlan<'a> {
+    data: &'a [u8],
+    mime: &'static str,
+    width: u32,
+    height: u32,
+    quality: u8,
+    transfer: PrintJpegTransfer,
+    source_window: Option<[u32; 4]>,
+}
+
+pub(super) fn is_rgb_bmp(data: &[u8], bits_per_pixel: u16) -> bool {
+    data.get(14..18) == Some(&40_u32.to_le_bytes())
+        && data.get(28..30) == Some(&bits_per_pixel.to_le_bytes())
+        && data.get(30..34) == Some(&0_u32.to_le_bytes())
+}
+
+fn print_jpeg_plan<'a>(
+    image: &'a ImageNode,
     bbox: BoundingBox,
     dpi: f64,
-) -> Option<ResolvedImagePayload> {
+    print_png_rgb555: Option<bool>,
+    print_bmp_full_color: bool,
+) -> Option<PrintJpegPlan<'a>> {
     if image.effect != ImageEffect::RealPic
         || image.brightness != 0
         || image.contrast != 0
@@ -36,24 +62,50 @@ pub(crate) fn print_jpeg_payload(
     if super::png_sampling::pdf_source(data) {
         return None;
     }
-    match detect_image_mime_type(data) {
+    let mime = detect_image_mime_type(data);
+    match mime {
         "image/bmp" | "image/png" | "image/gif" => (),
+        // 회전·반전 그림의 Print는 먼저 장치 표면을 그린다. 원본 RGB 래스터를
+        // 축 정렬 JPEG로 다시 압축하면 회전한 장치 표면에 손실이 중복된다.
+        "image/jpeg"
+            if !image.hancom2024_print_bitmap
+                // #8480 전체 영역 맞춤 JPEG 채움도 원본 RGB를 인쇄 폭에 맞춰
+                // 재압축한다. 잘린 창과 반복 채움은 이 계약에 포함하지 않는다.
+                && (image.fill_mode.is_none()
+                    || (image.crop.is_none() && image.source_rect.is_none()))
+                && !image.transform.has_transform() => {}
         _ => return None,
     }
     let header = crate::renderer::image_header::canvaskit_encoded_image_header(data)
         .filter(|header| header.is_within_decode_limits())?;
     let (width, height) = (header.width, header.height);
-    if let Some(crop) = image.crop {
+    let dib32 = mime == "image/bmp" && is_rgb_bmp(data, 32);
+    let dib24 = mime == "image/bmp" && is_rgb_bmp(data, 24);
+    let retain_rgb = print_bmp_full_color && (dib24 || dib32);
+    let source_window = if let Some(crop) = image.crop {
         let source = crate::renderer::svg::compute_image_crop_src(
             crop,
             super::image_crop_reference(image),
             f64::from(width),
             f64::from(height),
         );
-        if source != (0.0, 0.0, f64::from(width), f64::from(height)) {
-            return None;
+        if source == (0.0, 0.0, f64::from(width), f64::from(height)) {
+            None
+        } else {
+            // 한컴의 불투명 BMP는 원본에 완전히 들어 있는 픽셀 창을 먼저 자른다.
+            // 잘린 창도 고색수 품질과 RGB 원본을 같은 픽셀에서 구한다.
+            if !retain_rgb || image.transform.has_transform() {
+                return None;
+            }
+            let window = super::print_window::SourceWindow::for_image(image, width, height)?;
+            if !window.contained || !window.is_partial() {
+                return None;
+            }
+            Some(window.bounds)
         }
-    }
+    } else {
+        None
+    };
     let target = if image.source_rect.is_some() {
         image.transformed_paint_bbox(&bbox)
     } else {
@@ -63,23 +115,289 @@ pub(crate) fn print_jpeg_payload(
     if !nominal_width.is_finite() || nominal_width <= 0.0 {
         return None;
     }
-    let quality = (75.0 * nominal_width / f64::from(width))
-        .floor()
-        .clamp(35.0, 75.0) as u8;
-    let expand = image.hancom2024_print_bitmap;
-    let bytes = encode_print_jpeg(data, quality, expand)?;
+    let source_width = source_window.map_or(width, |[left, _, right, _]| right - left);
+    // 원본 RGB를 전송하는 BMP와 JPEG는 실제 인쇄 폭(pt)과 전송 창의
+    // 픽셀 폭으로 품질을 구한다. 먼저 화면 폭을 정수로 잘라 버리면
+    // 1px 미만 차이로 양자화 표와 팔레트 경계까지 달라진다.
+    let quality = if mime == "image/jpeg" || retain_rgb {
+        super::print_codec::requested_quality(target.width * 72.0 / dpi, source_width)
+    } else {
+        (75.0 * nominal_width / f64::from(source_width))
+            .floor()
+            .clamp(35.0, 75.0) as u8
+    };
+    // 한컴 PDF 1-up 장치는 이 DIB의 RGB를 보존하면서 같은 팔레트별 JPEG 품질을 쓴다.
+    // RGB555 장치의 Bayer 재구성과 JPEG 양자화 품질은 별도 단계다.
+    let expand_rgb555 = if mime == "image/png" {
+        print_png_rgb555.unwrap_or(image.hancom2024_print_bitmap)
+    } else {
+        dib32 || image.hancom2024_print_bitmap
+    };
+    let transfer = if retain_rgb {
+        PrintJpegTransfer::PaletteQuality
+    } else if expand_rgb555 {
+        PrintJpegTransfer::Rgb555
+    } else {
+        PrintJpegTransfer::Direct
+    };
+    Some(PrintJpegPlan {
+        data,
+        mime,
+        width,
+        height,
+        quality,
+        transfer,
+        source_window,
+    })
+}
+
+pub(crate) fn print_jpeg_payload(
+    image: &ImageNode,
+    bbox: BoundingBox,
+    dpi: f64,
+    print_png_rgb555: Option<bool>,
+    print_bmp_full_color: bool,
+) -> Option<ResolvedImagePayload> {
+    let PrintJpegPlan {
+        data,
+        mime,
+        quality,
+        transfer,
+        source_window,
+        ..
+    } = print_jpeg_plan(image, bbox, dpi, print_png_rgb555, print_bmp_full_color)?;
+    let bytes = if mime == "image/jpeg" {
+        // 한컴 2020 Print에서 원본 JPEG의 RGB를 유지하며 출력 폭으로 다시 압축한다.
+        let mut bytes = super::print_fill_jpeg::recompress_original_rgb(data, quality)?;
+        super::png_sampling::mark_print_jpeg(&mut bytes, false);
+        bytes
+    } else {
+        encode_print_jpeg_window(data, quality, transfer, source_window)?
+    };
     Some(ResolvedImagePayload {
         data: bytes,
         mime: "image/jpeg",
         // 품질은 배치에 종속된다. BinData 신원으로 다른 폭의 결과를 재사용하지 않는다.
-        kind: ResolvedImageKind::OutputDevice,
+        kind: if source_window.is_some() {
+            ResolvedImageKind::OutputDeviceWindow
+        } else {
+            ResolvedImageKind::OutputDevice
+        },
         suppress_effects: false,
     })
 }
 
+/// 한컴 2020 Print는 아래쪽만 자른 24비트 BMP의 끝에 원본 표본 여유를 둔다.
+/// JPEG의 그리기 높이는 전송 창에 맞추고 원래 그림의 클립은 그대로 유지한다.
+pub(crate) fn print_bottom_cropped_bmp(
+    image: &ImageNode,
+    bbox: BoundingBox,
+    dpi: f64,
+    frame: PrintRasterFrame,
+) -> Option<(BoundingBox, ResolvedImagePayload)> {
+    let (left, top, right, bottom) = image.crop?;
+    let (reference_width, reference_height) = image.original_size_hu?;
+    if image.hancom2024_print_bitmap
+        || image.fill_mode.is_some()
+        || image.source_rect.is_some()
+        || image.transform.skew.is_some()
+        || image.transform.image_frame_ratio.is_some()
+        || image.pre_rotation_ratio.is_some()
+        || left != 0
+        || top != 0
+        || i64::from(right) != i64::from(reference_width)
+        || bottom <= 0
+        || i64::from(bottom) >= i64::from(reference_height)
+    {
+        return None;
+    }
+    let data = image.data.as_deref()?;
+    if detect_image_mime_type(data) != "image/bmp" || !is_rgb_bmp(data, 24) {
+        return None;
+    }
+    let plan = print_jpeg_plan(image, bbox, dpi, None, true)?;
+    let visible_rows = f64::from(bottom) * f64::from(plan.height) / f64::from(reference_height);
+    let rows = ((visible_rows.round() as u32) + 3).min(plan.height);
+    let height_ratio = f64::from(rows) / visible_rows;
+    let mut data = encode_print_jpeg_window(
+        plan.data,
+        plan.quality,
+        plan.transfer,
+        Some([0, 0, plan.width, rows]),
+    )?;
+    frame
+        .with_draw_height_ratio(height_ratio)?
+        .attach(&mut data);
+    let draw = BoundingBox::new(bbox.x, bbox.y, bbox.width, bbox.height * height_ratio);
+    Some((
+        draw,
+        ResolvedImagePayload {
+            data,
+            mime: "image/jpeg",
+            kind: ResolvedImageKind::OutputDeviceWindow,
+            suppress_effects: false,
+        },
+    ))
+}
+
+/// 원본 RGB를 유지하는 한컴 Print는 큰 PNG와 24비트 BMP를 JPEG 띠로 전송한다.
+pub(crate) fn print_jpeg_bands(
+    image: &ImageNode,
+    bbox: BoundingBox,
+    dpi: f64,
+    print_png_rgb555: Option<bool>,
+    frame: PrintRasterFrame,
+) -> Option<Vec<(BoundingBox, ResolvedImagePayload)>> {
+    let source = image.data.as_deref()?;
+    let format = match detect_image_mime_type(source) {
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/png" => image::ImageFormat::Png,
+        "image/bmp" if is_rgb_bmp(source, 24) => image::ImageFormat::Bmp,
+        _ => return None,
+    };
+    if image.hancom2024_print_bitmap
+        || image.transform.has_transform()
+        || image.fill_mode.is_some()
+        || image.source_rect.is_some()
+    {
+        return None;
+    }
+    let PrintJpegPlan {
+        data,
+        width,
+        height,
+        quality,
+        transfer,
+        source_window,
+        ..
+    } = print_jpeg_plan(image, bbox, dpi, print_png_rgb555, false).or_else(|| {
+        (format == image::ImageFormat::Bmp)
+            .then(|| print_jpeg_plan(image, bbox, dpi, None, true))
+            .flatten()
+    })?;
+    let (first_source_row, end_source_row, draw, frame) =
+        if let Some([left, _, right, _]) = source_window {
+            if format != image::ImageFormat::Bmp || (left == 0 && right == width) {
+                return None;
+            }
+            let (x, y, crop_width, crop_height) = crate::renderer::svg::compute_image_crop_src(
+                image.crop?,
+                super::image_crop_reference(image),
+                f64::from(width),
+                f64::from(height),
+            );
+            // 한컴은 좌우를 자른 24비트 BMP도 원본 너비로 전송하고 그림 프레임에서 자른다.
+            // #10298 독립 PDF의 두 JPEG 띠는 위아래 경계에 각각 3개 표본을 남긴다.
+            let first = (y.round() as u32).saturating_sub(3);
+            let end = ((y + crop_height).round() as u32)
+                .saturating_add(3)
+                .min(height);
+            let scale_x = bbox.width / crop_width;
+            let scale_y = bbox.height / crop_height;
+            let draw = BoundingBox::new(
+                bbox.x - x * scale_x,
+                bbox.y + (f64::from(first) - y) * scale_y,
+                f64::from(width) * scale_x,
+                f64::from(end.checked_sub(first)?) * scale_y,
+            );
+            (first, end, draw, frame.with_image_draw_rect(bbox, draw)?)
+        } else if transfer == PrintJpegTransfer::Direct {
+            (0, height, bbox, frame)
+        } else {
+            return None;
+        };
+    // 독립 AIFT 9·19·25·37·40쪽에서 각각 316·270·493·595·432행씩 전송됐다.
+    // 연구용역보고서 118쪽의 1297×922 BMP도 한컴 2020·2024에서 461행 두 띠로 나뉜다.
+    // 원본 너비를 유지하고 각 띠가 1 Mi 픽셀 이내가 될 때까지 높이를 반으로 줄인다.
+    const MAX_BAND_PIXELS: u64 = 1 << 20;
+    let transfer_rows = end_source_row.checked_sub(first_source_row)?;
+    let jpeg = format == image::ImageFormat::Jpeg;
+    let band_rows = if jpeg {
+        // #8480 원본 JPEG는 전체 픽셀로 띠 수를 먼저 구해 행을 균등 분할한다.
+        // 한컴 Print 1766×1293 → 431×3행, 1290×876 → 438×2행,
+        // 1890×2775 → 463×5행과 마지막 460행. DIB의 이등분과 구분한다.
+        let count = (u64::from(width) * u64::from(transfer_rows)).div_ceil(MAX_BAND_PIXELS);
+        transfer_rows.div_ceil(u32::try_from(count).ok()?.max(1))
+    } else {
+        let mut rows = transfer_rows;
+        while u64::from(width) * u64::from(rows) > MAX_BAND_PIXELS {
+            rows = rows.div_ceil(2);
+        }
+        rows
+    };
+    if band_rows == transfer_rows {
+        return None;
+    }
+    let rgb = if jpeg {
+        let rgb = super::print_tone::decode_jpeg_fill_rgb(data)?;
+        if super::print_codec::palette_len(&rgb) < 32 {
+            return None;
+        }
+        rgb
+    } else {
+        let decoded = decode_image_with_format_limited(data, format)?.into_rgba8();
+        if opaque_palette(&decoded)?.len() < 32 {
+            return None;
+        }
+        image::DynamicImage::ImageRgba8(decoded).into_rgb8()
+    };
+    let row_bytes = usize::try_from(width).ok()?.checked_mul(3)?;
+    let band_bytes = row_bytes.checked_mul(usize::try_from(band_rows).ok()?)?;
+    let mut bands = Vec::new();
+    let first_byte = usize::try_from(first_source_row)
+        .ok()?
+        .checked_mul(row_bytes)?;
+    let end_byte = usize::try_from(end_source_row)
+        .ok()?
+        .checked_mul(row_bytes)?;
+    for (band, pixels) in rgb
+        .as_raw()
+        .get(first_byte..end_byte)?
+        .chunks(band_bytes)
+        .enumerate()
+    {
+        let first_row = u32::try_from(band).ok()?.checked_mul(band_rows)?;
+        let rows = u32::try_from(pixels.len() / row_bytes).ok()?;
+        let end_row = first_row.checked_add(rows)?;
+        let mut data = encode_rgb(pixels, width, rows, quality, false)?;
+        frame
+            .vertical_band(first_row, end_row, transfer_rows)?
+            .attach(&mut data);
+        let scale = draw.height / f64::from(transfer_rows);
+        bands.push((
+            BoundingBox::new(
+                draw.x,
+                draw.y + f64::from(first_row) * scale,
+                draw.width,
+                f64::from(rows) * scale,
+            ),
+            ResolvedImagePayload {
+                data,
+                mime: "image/jpeg",
+                kind: ResolvedImageKind::OutputDeviceWindow,
+                suppress_effects: false,
+            },
+        ));
+    }
+    Some(bands)
+}
+
 /// 중첩 메타파일 자원도 동일한 팔레트·양자화·전달 마커를 소비한다.
 /// 최초 사용 품질을 고르는 책임과 현재 배치의 프레임 책임은 호출자에게 있다.
-pub(crate) fn encode_print_jpeg(data: &[u8], quality: u8, expand: bool) -> Option<Vec<u8>> {
+pub(crate) fn encode_print_jpeg(
+    data: &[u8],
+    quality: u8,
+    transfer: PrintJpegTransfer,
+) -> Option<Vec<u8>> {
+    encode_print_jpeg_window(data, quality, transfer, None)
+}
+
+fn encode_print_jpeg_window(
+    data: &[u8],
+    quality: u8,
+    transfer: PrintJpegTransfer,
+    bounds: Option<[u32; 4]>,
+) -> Option<Vec<u8>> {
     if !(35..=75).contains(&quality) {
         return None;
     }
@@ -89,65 +407,98 @@ pub(crate) fn encode_print_jpeg(data: &[u8], quality: u8, expand: bool) -> Optio
         "image/gif" => image::ImageFormat::Gif,
         _ => return None,
     };
-    let header = crate::renderer::image_header::canvaskit_encoded_image_header(data)
+    crate::renderer::image_header::canvaskit_encoded_image_header(data)
         .filter(|header| header.is_within_decode_limits())?;
-    let (width, height) = (header.width, header.height);
-    memoized(Conversion::PrintJpeg { quality, expand }, data, || {
-        let mut decoded = decode_image_with_format_limited(data, format)?.to_rgba8();
-        // RGB555 전달과 JPEG 품질은 서로 다른 팔레트 경계를 소비한다.
-        // 변환 전 원본에서 큰 경계까지 세고 알파 검사는 모든 픽셀에서 유지한다.
-        let mut colors = HashSet::with_capacity(1025);
-        for pixel in decoded.pixels() {
-            if pixel[3] != 255 {
+    memoized(
+        Conversion::PrintJpeg {
+            quality,
+            transfer,
+            bounds,
+        },
+        data,
+        || {
+            let decoded = decode_image_with_format_limited(data, format)?;
+            let mut decoded = if let Some([left, top, right, bottom]) = bounds {
+                if right > decoded.width() || bottom > decoded.height() {
+                    return None;
+                }
+                decoded
+                    .crop_imm(left, top, right - left, bottom - top)
+                    .to_rgba8()
+            } else {
+                decoded.to_rgba8()
+            };
+            let (width, height) = decoded.dimensions();
+            // RGB555 전달과 JPEG 품질은 서로 다른 팔레트 경계를 소비한다.
+            // 변환 전 원본에서 큰 경계까지 세고 알파 검사는 모든 픽셀에서 유지한다.
+            let mut colors = opaque_palette(&decoded)?;
+            if colors.len() < 32 {
                 return None;
             }
-            if colors.len() <= 1024 {
-                colors.insert([pixel[0], pixel[1], pixel[2]]);
-            }
-        }
-        if colors.len() < 32 {
-            return None;
-        }
-        let quality = if expand {
-            super::print_codec::quality_for_palette(quality, colors.len())
-        } else {
-            quality
-        };
-        colors.extend([[0, 0, 0], [255, 255, 255]]);
-        let reconstruction = expand && colors.len() > 256;
-        if reconstruction {
-            // 257색 이상 전달은 RGB555 장치의 4×4 ordered dither를 거친다.
-            // 단순 c + (c >> 5)는 평균 명도만 근사하며 저명도 타일의 실제
-            // JPEG AC 성분을 잃는다. 독립 1..255 타일의 decoder pixels로 확인했다.
-            const BAYER: [[u8; 4]; 4] =
-                [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-            for (x, y, pixel) in decoded.enumerate_pixels_mut() {
-                for channel in &mut pixel.0[..3] {
-                    // 독립 125..129행의 원본들은 y-height 위상을 따른다.
-                    // 배치 좌표가 아니라 DIB scan surface의 원본 높이가 정한다.
-                    let threshold =
-                        BAYER[(y as usize + 4 - height as usize % 4) % 4][x as usize % 4];
-                    let value = (*channel & 0xf8)
-                        .saturating_add(u8::from(2 * (*channel & 7) > threshold) * 8)
-                        .min(248);
-                    *channel = value.saturating_add(value >> 5);
+            let quality = if transfer != PrintJpegTransfer::Direct {
+                super::print_codec::quality_for_palette(quality, colors.len())
+            } else {
+                quality
+            };
+            colors.extend([[0, 0, 0], [255, 255, 255]]);
+            let reconstruction = transfer == PrintJpegTransfer::Rgb555 && colors.len() > 256;
+            if reconstruction {
+                // 257색 이상 전달은 RGB555 장치의 4×4 ordered dither를 거친다.
+                // 단순 c + (c >> 5)는 평균 명도만 근사하며 저명도 타일의 실제
+                // JPEG AC 성분을 잃는다. 독립 1..255 타일의 decoder pixels로 확인했다.
+                const BAYER: [[u8; 4]; 4] =
+                    [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+                for (x, y, pixel) in decoded.enumerate_pixels_mut() {
+                    for channel in &mut pixel.0[..3] {
+                        // 독립 125..129행의 원본들은 y-height 위상을 따른다.
+                        // 배치 좌표가 아니라 DIB scan surface의 원본 높이가 정한다.
+                        let threshold =
+                            BAYER[(y as usize + 4 - height as usize % 4) % 4][x as usize % 4];
+                        let value = (*channel & 0xf8)
+                            .saturating_add(u8::from(2 * (*channel & 7) > threshold) * 8)
+                            .min(248);
+                        *channel = value.saturating_add(value >> 5);
+                    }
                 }
             }
+            let rgb = image::DynamicImage::ImageRgba8(decoded).to_rgb8();
+            encode_rgb(rgb.as_raw(), width, height, quality, reconstruction)
+        },
+    )
+}
+
+fn opaque_palette(decoded: &image::RgbaImage) -> Option<HashSet<[u8; 3]>> {
+    let mut colors = HashSet::with_capacity(1025);
+    for pixel in decoded.pixels() {
+        if pixel[3] != 255 {
+            return None;
         }
-        let rgb = image::DynamicImage::ImageRgba8(decoded).to_rgb8();
-        let mut output = Vec::new();
-        let mut encoder = Encoder::new(&mut output, quality);
-        encoder.set_sampling_factor(SamplingFactor::F_2_2);
-        encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
-        encoder
-            .encode(
-                rgb.as_raw(),
-                width.try_into().ok()?,
-                height.try_into().ok()?,
-                ColorType::Rgb,
-            )
-            .ok()?;
-        super::png_sampling::mark_print_jpeg(&mut output, reconstruction);
-        Some(output)
-    })
+        if colors.len() <= 1024 {
+            colors.insert([pixel[0], pixel[1], pixel[2]]);
+        }
+    }
+    Some(colors)
+}
+
+pub(super) fn encode_rgb(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    reconstruction: bool,
+) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    let mut encoder = Encoder::new(&mut output, quality);
+    encoder.set_sampling_factor(SamplingFactor::F_2_2);
+    encoder.set_chroma_subsampling_method(ChromaSubsamplingMethod::Average);
+    encoder
+        .encode(
+            bytes,
+            width.try_into().ok()?,
+            height.try_into().ok()?,
+            ColorType::Rgb,
+        )
+        .ok()?;
+    super::png_sampling::mark_print_jpeg(&mut output, reconstruction);
+    Some(output)
 }

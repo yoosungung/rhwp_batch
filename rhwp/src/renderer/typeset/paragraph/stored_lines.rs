@@ -24,6 +24,128 @@ pub(in crate::renderer::typeset) fn stored_page_boundary_invalidated_at_current_
         )
 }
 
+/// A blank at an automatic reset may fit at the end of a shortened body frame.
+/// The blank still consumes its entire stored advance. The following paragraph
+/// keeps the new source page and enters it with its own stored origin.
+pub(in crate::renderer::typeset) fn stored_blank_prefix_fits_reduced_frame(
+    st: &super::super::TypesetState,
+    paragraphs: &[Paragraph],
+    index: usize,
+    styles: &ResolvedStyleSet,
+) -> bool {
+    use crate::model::paragraph::ColumnBreakType;
+    use crate::renderer::pagination::PageItem;
+
+    let Some((before, paragraph)) = index
+        .checked_sub(1)
+        .and_then(|previous| paragraphs.get(previous).zip(paragraphs.get(index)))
+    else {
+        return false;
+    };
+    let [line] = paragraph.line_segs.as_slice() else {
+        return false;
+    };
+    let advance = line.line_height.saturating_add(line.line_spacing);
+    if st.col_count != 1
+        || !st.profile.hwp5_stored_pagination_layout()
+        || st.profile.session_edited()
+        || st.profile.hwp3_layout()
+        || st.hide_empty_line
+        || st.current_items.is_empty()
+        || st.current_endnote_flow
+        || st.current_start_height != 0.0
+        || st.wrap_around_cs >= 0
+        || paragraph.column_type != ColumnBreakType::None
+        || paragraph.stored_text_partition_is_dirty()
+        || paragraph.cell_format_vpos_dirty
+        || !paragraph.text.is_empty()
+        || !paragraph.controls.is_empty()
+        || line.vertical_pos != 0
+        || line.is_first_line_of_page()
+        || line.is_first_line_of_column()
+        || super::is_synthetic_line_seg(line)
+        || line.line_height <= 0
+        || line.line_spacing < 0
+        || styles
+            .para_styles
+            .get(paragraph.para_shape_id as usize)
+            .is_none_or(|style| {
+                style.page_break_before || style.spacing_before != 0.0 || style.spacing_after != 0.0
+            })
+        || !paragraphs.get(index + 1).is_some_and(|next| {
+            next.column_type == ColumnBreakType::None
+                && next.line_segs.first().is_some_and(|next_line| {
+                    next_line.vertical_pos == advance && !super::is_synthetic_line_seg(next_line)
+                })
+        })
+    {
+        return false;
+    }
+
+    let dpi = st.layout.dpi;
+    let needed = hwpunit_to_px(advance, dpi);
+    let occupied = st
+        .visible_float_exclusions
+        .iter()
+        .map(|region| region.bottom)
+        .fold(st.current_height, f64::max);
+    let capacity = st.available_height();
+    if occupied + needed > capacity {
+        return false;
+    }
+    // A retained source origin on the preceding owner proves a projection in
+    // this frame. A certified positive opening also leaves source space behind
+    // when the preceding paragraph has already been placed on the earlier page.
+    let shifted = |p: &Paragraph| {
+        p.layout_stored_first_origin
+            .zip(p.line_segs.first())
+            .map_or(0, |(original, first)| {
+                original.saturating_sub(first.vertical_pos)
+            })
+    };
+    let removed = shifted(before);
+    if removed > 0 && occupied + hwpunit_to_px(removed, dpi) + needed > capacity {
+        return true;
+    }
+    let Some(PageItem::FullParagraph {
+        para_index: opening,
+    }) = st.current_items.first()
+    else {
+        return false;
+    };
+    let Some((preceding_index, first)) = opening
+        .checked_sub(1)
+        .zip(paragraphs.get(*opening).and_then(|p| p.line_segs.first()))
+    else {
+        return false;
+    };
+    if first.vertical_pos <= 0
+        || super::is_synthetic_line_seg(first)
+        || !st.pages.iter().rev().nth(1).is_some_and(|page| {
+            page.section_index == st.section_index
+                && page.column_contents.last().is_some_and(|column| {
+                    matches!(column.items.last(), Some(PageItem::FullParagraph { para_index })
+                        if *para_index == preceding_index)
+                })
+        })
+    {
+        return false;
+    }
+    let preceding = &paragraphs[preceding_index];
+    let preceding_opening_blank = preceding.text.is_empty()
+        && preceding.controls.is_empty()
+        && matches!(preceding.line_segs.as_slice(), [previous]
+            if previous.vertical_pos == 0
+                && previous.line_height.saturating_add(previous.line_spacing) == first.vertical_pos);
+    if shifted(preceding) <= 0 && !preceding_opening_blank {
+        return false;
+    }
+    stored_tail_end_and_advance_hu(before).is_some_and(|(source_end, _)| {
+        let original_end = occupied + hwpunit_to_px(first.vertical_pos, dpi);
+        original_end.max(hwpunit_to_px(source_end, dpi)) + needed > capacity
+    })
+}
+
 /// 현재 실제 페이지가 저장 프레임의 중간부터 시작하는지 실제 앞뒤 소유로 확인한다.
 /// 저장 prefix가 이전 실제 페이지에서 소비됐으면 다음 자동 reset도 재배분 대상이다.
 #[derive(Clone, Copy)]
@@ -52,18 +174,29 @@ pub(in crate::renderer::typeset) fn stored_tail_boundary_invalidated_at_current_
     index: usize,
     styles: &crate::renderer::style_resolver::ResolvedStyleSet,
 ) -> bool {
-    matches!(
-        stored_frame_prefix(st, paragraphs, index, styles),
-        Some(StoredFramePrefix::OmittedFromInput)
-    ) || stored_page_boundary_invalidated_by_reflow(
-        st.profile,
-        st.col_count,
-        &st.current_items,
-        paragraphs,
-        index,
-        st.current_height,
-        st.layout.dpi,
-    )
+    (st.col_count == 1
+        && crate::renderer::typeset::stored_reset_ownership::closed_float_reset_is_stale(
+            st.profile,
+            paragraphs,
+            index,
+            &st.current_items,
+            st.vpos_page_base.or(st.vpos_lazy_base),
+            st.current_height,
+            st.layout.dpi,
+        ))
+        || matches!(
+            stored_frame_prefix(st, paragraphs, index, styles),
+            Some(StoredFramePrefix::OmittedFromInput)
+        )
+        || stored_page_boundary_invalidated_by_reflow(
+            st.profile,
+            st.col_count,
+            &st.current_items,
+            paragraphs,
+            index,
+            st.current_height,
+            st.layout.dpi,
+        )
 }
 
 fn stored_frame_prefix(
@@ -152,7 +285,15 @@ fn stored_frame_prefix(
                             .line_segs
                             .iter()
                             .all(|line| !super::is_synthetic_line_seg(line))
-                }) && crate::renderer::height_cursor::paragraph_origin_rewinds(before, after)
+                }) && (crate::renderer::height_cursor::paragraph_origin_rewinds(before, after)
+                    // #8480 완전히 수용한 본문 안에서도 첫 줄의 이전 저장 축이 끝난다.
+                    // 다음 문단이 마지막 줄의 전진을 이어받아야 새 축을 확정한다.
+                    || (before.controls.is_empty()
+                        && crate::renderer::height_cursor::last_stored_restart(before).is_some()
+                        && before.line_segs.last().zip(after.line_segs.first()).is_some_and(|(last, next)| {
+                            last.vertical_pos.checked_add(last.line_height)
+                                .and_then(|end| end.checked_add(last.line_spacing)) == Some(next.vertical_pos)
+                        })))
             })
     });
     if accepted_source_restart {
@@ -181,10 +322,8 @@ fn stored_frame_prefix(
         .rev()
         .nth(1)
         .filter(|page| page.section_index == st.section_index)?;
-    let previous = previous_page
-        .column_contents
-        .last()
-        .and_then(|col| col.items.last())?;
+    let previous_items = &previous_page.column_contents.last()?.items;
+    let previous = previous_items.last()?;
     let first = st.current_items.first()?;
     let complete_tac_source = |para: &Paragraph| {
         matches!(para.controls.as_slice(), [crate::model::control::Control::Table(table)]
@@ -237,7 +376,8 @@ fn stored_frame_prefix(
             PageItem::PartialParagraph { para_index, end_line, .. }
             if *para_index == owner && *end_line == start)
             && position(para, start) > position(para, start - 1)
-            && (0..start).any(|line| position(para, line) == 0))
+            && ((0..start).any(|line| position(para, line) == 0)
+                || consumed_float_body_prefix(previous_items, para, owner, start)))
         .then_some(StoredFramePrefix::ConsumedOnEarlierPage);
     }
     let before_index = owner.checked_sub(1)?;
@@ -275,6 +415,42 @@ fn stored_frame_prefix(
                     .saturating_add(before.line_segs[last].line_height)
                     .saturating_add(before.line_segs[last].line_spacing))))
     .then_some(StoredFramePrefix::ConsumedOnEarlierPage)
+}
+
+/// 표 밴드가 같은 문단의 앞뒤 조각 사이에 놓이면 이전 쪽에서 저장 줄의
+/// 시작 부분을 이미 소비했다. 저장 축의 원점이 0이 아니어도 같은 프레임이다.
+fn consumed_float_body_prefix(
+    previous_items: &[crate::renderer::pagination::PageItem],
+    para: &Paragraph,
+    owner: usize,
+    start: usize,
+) -> bool {
+    use crate::renderer::pagination::PageItem;
+
+    let [.., PageItem::PartialParagraph {
+        para_index: prefix,
+        start_line: 0,
+        end_line: before_table,
+    }, PageItem::Table {
+        para_index: table_host,
+        ..
+    }, PageItem::PartialParagraph {
+        start_line: after_table,
+        ..
+    }] = previous_items
+    else {
+        return false;
+    };
+    *prefix == owner
+        && table_host.checked_add(1) == Some(owner)
+        && *after_table == *before_table
+        && start > *before_table
+        && before_table.checked_sub(1).is_some_and(|previous| {
+            para.line_segs
+                .get(previous)
+                .zip(para.line_segs.get(*before_table))
+                .is_some_and(|(before, after)| after.vertical_pos < before.vertical_pos)
+        })
 }
 
 /// 위쪽에서 시작한 큰 개체 줄도 끝까지 소비했다면 다음 저장 프레임의 경계를 따른다.
@@ -616,12 +792,27 @@ pub(in crate::renderer::typeset) fn spacing_trim_restorable(
             // 빈 호스트의 자리차지 표는 하나여도 현재 흐름에서 lane을 예약한다.
             // 저장 vpos의 높이 증거만으로 현재 쪽 원점 복원을 가정하면 안 된다.
             // 앞 문단의 줄간격을 보존해 예약과 실제 출력에 같은 원점을 전달한다.
-            let flow_lane_tables = !super::super::para_has_visible_text(para)
-                && para.controls.iter().any(|control| {
+            // 글 있는 호스트도 같다. 표 문단 경로는 저장 vpos 스냅을 하지 않으므로 앞 문단에서
+            // 깎은 끝 줄간격이 돌아오지 않고, 표 앵커만 그만큼 위로 간다(07362 인쇄 151쪽
+            // 「2) 지정 현황」 뒤 표 12px, 성북구 자원순환집행계획 168쪽 문단 1562 → 1563 의
+            // [표 7-2] 7.2px). 한 줄 호스트도 포함한다 — 각주 적합 예약을 구분선 굵기 없이
+            // 세면(#10087) #8891 PDF 124~126쪽의 이어지는 표 첫 조각도 이 간격을 보존한 채
+            // 한/글 2020 Print 와 같게 나뉜다(raw 99.96·99.95·99.84%, 좁힌 규칙은 87·75·58%).
+            let flow_lane_tables = para.controls.iter().any(|control| {
+                matches!(control, crate::model::control::Control::Table(table)
+                    if crate::renderer::float_placement::is_para_topbottom_float(&table.common))
+            });
+            // 글자처럼 취급한 표 하나가 유일한 저장 줄을 소유한 host 도 같다 — 표 문단 경로는
+            // 제목 쪽이 아니면 스냅하지 않아 앞 문단의 끝 줄간격이 흐름에서 사라지고, 그 뒤 lazy
+            // 원점이 그만큼 어긋나 뒤 자리차지 표 앵커가 위로 간다(성북구 자원순환집행계획
+            // 41쪽: 문단 386 끝 줄간격 16px 트림 → [표 2-15] 가 한/글 2020 Print 보다 10px 위).
+            let sole_tac_table_line = para.line_segs.len() == 1
+                && !super::super::para_has_visible_text(para)
+                && para.controls.iter().all(|control| {
                     matches!(control, crate::model::control::Control::Table(table)
-                        if crate::renderer::float_placement::is_para_topbottom_float(&table.common))
+                        if table.common.treat_as_char)
                 });
-            return !flow_lane_tables;
+            return !flow_lane_tables && !sole_tac_table_line;
         }
         match para.line_segs.first() {
             Some(seg) if seg.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0 => {

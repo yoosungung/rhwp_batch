@@ -8,26 +8,25 @@ use crate::model::{
 
 /// 연속된 저장 사다리의 원점으로 빈 줄 자체의 점유를 확인한다.
 /// 형제 셀의 유무는 이 줄 상자의 흐름 소유를 바꾸지 않는다.
-fn closed_stored_empty_line_owns_advance(
+pub(super) fn closed_stored_empty_line_owns_advance(
     cell: &Cell,
-    unit: &CellUnit,
+    index: usize,
     styles: &ResolvedStyleSet,
     dpi: f64,
 ) -> bool {
-    if cell.dirty_flag || unit.vis_start != 0 || unit.vis_end != 1 {
+    if cell.dirty_flag {
         return false;
     }
-    let Some(previous) = unit
-        .para_idx
+    let Some(previous) = index
         .checked_sub(1)
         .and_then(|index| cell.paragraphs.get(index))
     else {
         return false;
     };
-    let Some(paragraph) = cell.paragraphs.get(unit.para_idx) else {
+    let Some(paragraph) = cell.paragraphs.get(index) else {
         return false;
     };
-    let next = cell.paragraphs.get(unit.para_idx + 1);
+    let next = cell.paragraphs.get(index + 1);
     if !previous.controls.is_empty()
         || !paragraph.controls.is_empty()
         || [Some(previous), Some(paragraph), next]
@@ -199,9 +198,53 @@ impl LayoutEngine {
             + i64::from(before.line_height)
             + i64::from(before.line_spacing)
             - i64::from(line.vertical_pos);
-        (paragraph_gap_hu.is_finite() && (incoming_delta as f64 + paragraph_gap_hu).abs() <= 2.0)
-            .then(|| line.line_height.checked_add(line.line_spacing))
-            .flatten()
+        if !paragraph_gap_hu.is_finite() {
+            return None;
+        }
+        if (incoming_delta as f64 + paragraph_gap_hu).abs() > 2.0 {
+            // 저장 시 같은 원점에 겹친 두 줄이라도 앞 문단의 끝에 글자가
+            // 추가된 경우 기존의 독립 빈 문단은 접히지 않고 다음 단으로 간다.
+            // 직전 슬롯이 그 원점까지 닫히고 실제 글자가 끝 줄을 차지해야 한다.
+            let last = previous.line_segs.len() - 1;
+            let start = previous.utf16_pos_to_char_idx(previous.line_seg_text_start(last));
+            let (prior, gap) = if last > 0 {
+                (&previous.line_segs[last - 1], 0.0)
+            } else {
+                // 새 글줄이 별도 문단이면 문단 경계 양쪽의 간격도 반영한다.
+                let lead = cell.paragraphs.get(index.checked_sub(2)?)?;
+                if lead.stored_text_partition_is_dirty() || lead.cell_format_vpos_dirty {
+                    return None;
+                }
+                let style = styles.para_styles.get(lead.para_shape_id as usize)?;
+                (
+                    lead.line_segs.last()?,
+                    (style.spacing_after + left_style.spacing_before)
+                        * crate::renderer::HWPUNIT_PER_INCH
+                        / self.dpi,
+                )
+            };
+            let delta = i64::from(prior.vertical_pos)
+                + i64::from(prior.line_height)
+                + i64::from(prior.line_spacing)
+                - i64::from(line.vertical_pos);
+            if line.vertical_pos == 0
+                || before.vertical_pos != line.vertical_pos
+                || prior.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+                || prior.line_height <= 0
+                || prior.vertical_pos < 0
+                || prior.vertical_pos >= line.vertical_pos
+                || !gap.is_finite()
+                || (delta as f64 + gap).abs() > 2.0
+                || !previous
+                    .text
+                    .chars()
+                    .skip(start)
+                    .any(|ch| !ch.is_whitespace() && !ch.is_control() && ch != '\u{fffc}')
+            {
+                return None;
+            }
+        }
+        line.line_height.checked_add(line.line_spacing)
     }
 
     /// 실제 저장 줄 상자는 글자가 없어도 높이를 소유한다. 보조 spacer의
@@ -227,7 +270,9 @@ impl LayoutEngine {
         }
         // 실제 종료 줄은 뒤 문단이 없어도 앞 저장 메트릭의 닫힘으로 소유를 증명한다.
         if unit.owns_stored_closing_line
-            || closed_stored_empty_line_owns_advance(cell, unit, styles, self.dpi)
+            || (unit.vis_start == 0
+                && unit.vis_end == 1
+                && closed_stored_empty_line_owns_advance(cell, unit.para_idx, styles, self.dpi))
             || self.closed_nested_frame_owns_following_empty_line(cell, table, unit, styles)
         {
             return true;
@@ -299,6 +344,17 @@ impl LayoutEngine {
         let authentic = |seg: &crate::model::paragraph::LineSeg| {
             seg.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY == 0
         };
+        // #8480 같은 행의 칸들이 함께 되감기고 다음 줄의 원점이 빈 줄 한 칸만큼
+        // 전진했다면, 이전 쪽에 못 들어간 빈 줄이 새 쪽의 첫 슬롯을 소유한다.
+        // 원점 0으로 재개하는 앞 쪽의 빈 꼬리는 계속 건너뛴다.
+        if para.line_segs.len() == 1
+            && next_seg.vertical_pos > 0
+            && next_seg.vertical_pos < seg.vertical_pos
+            && seg.line_height.checked_add(seg.line_spacing) == Some(next_seg.vertical_pos)
+            && self.stored_row_first_restart_at(cell, table, unit.para_idx + 1, 0)
+        {
+            return true;
+        }
         // 저장 줄 상자가 실제 다음 원점까지 전진해야 한다. 저장 높이만 존재하는
         // overlay/종료 spacer를 모두 예약하면 기존 거대 셀의 컷이 바뀐다.
         authentic(seg)

@@ -20,14 +20,14 @@ pub(super) fn render(
         .ok_or_else(|| JsValue::from_str(&format!("unsupported render profile: {profile}")))?;
     crate::renderer::image_resolver::with_decoded_handoff(|| {
         let tree = document
-            .build_canvas_page_layer_tree_with_profile(page, profile)
+            .build_canvas_page_layer_tree_shared_with_profile(page, profile)
             .map_err(JsValue::from)?;
         let scale = normalize_canvas_scale(tree.page_width, tree.page_height, scale)
             .map_err(JsValue::from_str)?;
         canvas.set_width(scaled_canvas_extent(tree.page_width, scale));
         canvas.set_height(scaled_canvas_extent(tree.page_height, scale));
         let mut renderer = WebCanvasRenderer::new(canvas)?;
-        renderer.set_hft_outline_fonts(&document.hft_outline_fonts);
+        renderer.set_hft_outline_fonts(&document.legacy_font_outlines);
         renderer.set_scale(scale);
         renderer.set_strict_glyph_outline_replay(true);
         renderer.render_page(&tree).map_err(JsValue::from)?;

@@ -7,7 +7,7 @@ fn estimate_regenerated_line_text_width(
     style: &TextStyle,
     regenerated_line_space_metric: bool,
 ) -> f64 {
-    let measured = estimate_text_width_unrounded(text, style);
+    let measured = crate::renderer::layout::line_break_text_width(text, style);
     if !regenerated_line_space_metric {
         return measured;
     }
@@ -338,6 +338,14 @@ fn is_leader_char(c: char) -> bool {
 /// 채움으로 인정하는 최소 연속 길이 — 문장의 마침표·말줄임표를 채움으로 오인하지 않는다.
 const MIN_LEADER_RUN: usize = 4;
 
+fn has_leader_fill(run: &ComposedTextRun) -> bool {
+    let mut count = 0;
+    effective_text_for_metrics(run).chars().any(|ch| {
+        count = if is_leader_char(ch) { count + 1 } else { 0 };
+        count == MIN_LEADER_RUN
+    })
+}
+
 /// 판정과 출력이 같은 문자 구간을 사용한다. 인덱스는 Unicode scalar 기준이다.
 fn leader_fill_spans(chars: &[char]) -> Vec<std::ops::Range<usize>> {
     match leader_fill_spans_with_storage(chars, &crate::storage::Unbounded) {
@@ -403,6 +411,11 @@ pub(crate) fn trim_leader_fill_overflow_with_storage<S: crate::storage::Storage>
             return Ok(());
         }
         for line in &mut composed.lines {
+            // Only spans inside a single run can be trimmed. Ordinary stored lines
+            // need no font measurements, even when their text overflows the cell.
+            if !line.runs.iter().any(has_leader_fill) {
+                continue;
+            }
             let mut width = estimate_composed_line_width_with_storage(line, styles, storage)?;
             if width <= inner_width_px
                 || !line_overflow_is_leader_fill_with_storage(
@@ -624,16 +637,21 @@ pub(crate) fn recompose_horizontal_cell_lines_for_width_with_storage<S: crate::s
     storage: &S,
 ) -> Result<(), S::Error> {
     let _: () = {
+        let stored_geometry_policy = stored_geometry_policy.into();
+        let style = styles.para_styles.get(para.para_shape_id as usize);
+        let stored_minimum_width = (repair_stored_overflow
+            && !stored_geometry_policy.requires_realign)
+            .then(|| stored_minimum_cell_row_width(para, cell_inner_width_px, style, dpi))
+            .flatten();
+        let cell_box = stored_minimum_width.map_or_else(
+            || ParagraphBox::content_for_style(cell_inner_width_px, style, dpi),
+            |minimum| ParagraphBox::content(0..minimum),
+        );
         recompose_cell_lines_in_frame_with_storage(
             composed,
             para,
             // [#7422] 위와 같은 계약. 렌더/측정 공통 경로도 문단 여백을 뺀다.
-            ParagraphBox::content_for_style(
-                cell_inner_width_px,
-                styles.para_styles.get(para.para_shape_id as usize),
-                dpi,
-            )
-            .with_line_wrap_squeeze(line_wrap_squeeze),
+            cell_box.with_line_wrap_squeeze(line_wrap_squeeze),
             styles,
             dpi,
             stored_geometry_policy,
@@ -705,19 +723,170 @@ pub(crate) fn stored_rows_are_stale(
     para: &Paragraph,
     inner_width_px: f64,
     styles: &ResolvedStyleSet,
-    line_wrap_squeeze: bool,
+    frame: &LayoutFrame,
 ) -> bool {
     match stored_rows_are_stale_with_storage(
         composed,
         para,
         inner_width_px,
         styles,
-        line_wrap_squeeze,
+        frame,
         &crate::storage::Unbounded,
     ) {
         Ok(value) => value,
         Err(never) => match never {},
     }
+}
+
+/// 각주 본문과 별도로, 원본 줄이 소유한 참조 번호의 전진은 본문 폭을 차지한다.
+/// 줄 끝 공백은 다음 줄로 넘치지 않으며, 내부 공백은 문단의 압축 가능량까지 허용한다.
+fn stored_footnote_row_overflows<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    para: &Paragraph,
+    styles: &ResolvedStyleSet,
+    inner_width: f64,
+    frame: &LayoutFrame,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    let count = composed.lines.len();
+    if count < 2
+        || !para
+            .controls
+            .iter()
+            .any(|control| matches!(control, Control::Footnote(_)))
+        || stored_row_fragments::crosses_physical_frame(para)
+        || count != para.line_segs.len()
+        || inner_width <= 0.0
+        // 내어쓰기·문단 머리·여러 슬롯이 있는 저장 줄의 segment_width는 본문이
+        // 실제로 쓸 수 있는 폭과 다르다. 이런 줄의 캐시는 저장 프레임 판정에 맡긴다.
+        || !frame.exclusions.is_empty()
+        || para.line_segs.iter().any(|seg| {
+            seg.tag & (LineSeg::TAG_IMPLEMENTATION_PROPERTY | LineSeg::TAG_INDENTATION
+                | LineSeg::TAG_PARAGRAPH_HEAD | LineSeg::TAG_AUTO_HYPHENATION) != 0
+                || seg.column_start != para.line_segs[0].column_start
+                || seg.segment_width != para.line_segs[0].segment_width
+        })
+
+    {
+        return Ok(false);
+    }
+    let dpi = styles.resolved_dpi.unwrap_or(crate::renderer::DEFAULT_DPI);
+    let condense = styles
+        .para_styles
+        .get(para.para_shape_id as usize)
+        .map_or(0, |style| style.condense_min_space);
+    let mut advances = storage.vec(count)?;
+    advances.resize(count, 0.0);
+    for (control, raw) in para
+        .controls
+        .iter()
+        .zip(para.control_utf16_positions_with_storage(storage)?)
+    {
+        if let Control::Footnote(note) = control {
+            let row = para
+                .line_segs
+                .partition_point(|seg| para.line_seg_text_start_of(seg.text_start) <= raw)
+                .saturating_sub(1);
+            advances[row] += crate::renderer::layout::note_reference_advance(
+                control,
+                note.number,
+                styles,
+                find_active_char_shape(&para.char_shapes, raw),
+            );
+        }
+    }
+    'rows: for (line, markers) in composed.lines.iter().zip(advances).take(count - 1) {
+        if markers == 0.0 || line.has_line_break || line.segment_width <= 0 {
+            continue;
+        }
+        let mut used = markers;
+        let mut trailing = true;
+        let mut savings = 0;
+        for run in line.runs.iter().rev() {
+            let text = effective_text_for_metrics(run);
+            if text.contains(['\t', '\u{ad}']) {
+                continue 'rows;
+            }
+            let text = if trailing {
+                text.trim_end_matches(' ')
+            } else {
+                text
+            };
+            if text.is_empty() {
+                continue;
+            }
+            trailing = false;
+            let mut style = run.try_text_style(styles, storage)?;
+            used += estimate_text_width(text, &style);
+            style.letter_spacing = 0.0;
+            let spaces = text.bytes().filter(|byte| *byte == b' ').count() as i64;
+            if spaces > 0 && condense > 0 {
+                savings += spaces
+                    * line_breaking::condense_space_budget_for_px(
+                        estimate_text_width(" ", &style),
+                        condense,
+                        dpi,
+                    );
+            }
+        }
+        let minimum = crate::renderer::px_to_hwpunit(used, dpi)
+            - line_breaking::whole_space_savings_hwp(savings);
+        if minimum > line.segment_width
+            && minimum > crate::renderer::px_to_hwpunit(inner_width, dpi)
+        {
+            // 저장 줄 전체가 번호를 빼고 채운 결과와 같아야, 번호 누락으로
+            // 옛 줄이 만들어졌다는 근거가 있다. 정상 저장 줄의 글꼴 추정 오차를 보존한다.
+            return line_breaking::stored_rows_match_without_footnote_advances(
+                para, frame, styles, dpi, storage,
+            );
+        }
+    }
+    Ok(false)
+}
+
+/// 저장 뒤 글꼴 프로그램이 바뀌어 여러 줄의 경계를 재검토해야 하는 경우.
+pub(crate) fn stored_advances_changed<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    Ok(styles.hangul2024_layout
+        && styles.stored_rows_before_hancom_2024
+        && composed.lines.len() >= 2
+        && (stored_rows_hold_resupplied_glyph(composed, styles, storage)?
+            || stored_rows_hold_replaced_human_myeongjo(composed, styles, storage)?))
+}
+
+/// 단일 행 셀로 닫힌 인라인 표에 한해, 저장 줄을 만든 전진과 현재 전진이
+/// 다르면 행 높이도 재측정한다. 병합 셀의 다중 행 제약과 분할 조각의
+/// 예약 높이는 한 행의 줄 수만으로 대체할 수 없다.
+pub(crate) fn uses_independent_inline_rows(
+    table: &crate::model::table::Table,
+    styles: &ResolvedStyleSet,
+) -> bool {
+    styles.hangul2024_layout
+        && styles.stored_rows_before_hancom_2024
+        && table.common.treat_as_char
+        && table.cells.iter().all(|cell| cell.row_span == 1)
+}
+
+pub(crate) fn inline_table_advances_changed<S: crate::storage::Storage>(
+    table: &crate::model::table::Table,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    if !uses_independent_inline_rows(table, styles) {
+        return Ok(false);
+    }
+    for para in table.cells.iter().flat_map(|cell| &cell.paragraphs) {
+        if para.line_segs.len() > 1 && !super::para_has_no_stored_line_segs(para) {
+            let composed = compose_paragraph_in_context_with_storage(para, styles, storage)?;
+            if stored_advances_changed(&composed, styles, storage)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
@@ -727,7 +896,7 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     styles: &ResolvedStyleSet,
     // "한 줄로 입력"(SQUEEZE) 칸. 한/글은 저장 줄 하나에 글을 밀어 넣고 넘치면 겹쳐 찍으므로
     // 과밀만으로는 저장 줄 나눔이 낡았다고 보지 않는다.
-    line_wrap_squeeze: bool,
+    frame: &LayoutFrame,
     storage: &S,
 ) -> Result<bool, S::Error> {
     Ok({
@@ -749,6 +918,29 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
         {
             return Ok(false);
         }
+        // 한/글 2024 는 한컴바탕의 낫표·괄호·한점 리더를 함초롬바탕의 전진으로 공급한다
+        // (`hancom2024_resupplies_glyph`). 그 앞 제품이 저장한 줄은 같은 글자를 1em 으로
+        // 나눈 것이라, 한/글 2024 는 그 문단을 새 전진으로 다시 나눈다 — 신구대비표
+        // (한/글 7.5 저장) 1쪽 `제1조(목적) … 「조달사업에 관한 법률 / 시행령」…` 저장 줄을
+        // 한/글 2024 Print 는 `… 법률 / 시행령」제9조의3 …` 대신 글자 단위로 당겨 채운다.
+        // 휴먼명조 HFT를 TrueType으로 바꿔 재는 경우도 이전 제품의 저장 줄을 다시 나눈다.
+        // 2024에서 저장한 줄은 새 전진을 이미 반영하므로 줄 경계의 공백을 보존한다.
+        // 저장 행을 확정한 줄은 같은 가로 상자에서 글꼴 교체만으로 무효화하지 않는다.
+        // 편집, 폭 변경, 실제 넘침 등 독립적인 재조판 조건은 그대로 검사한다.
+        let owns_row = para.layout_owns_row_height
+            && !para.cell_format_vpos_dirty
+            && stored_word_tail::stored_rows_match_paragraph_box(
+                para,
+                &ParagraphBox::content(frame.horizontal.clone()),
+            );
+        if !owns_row && stored_advances_changed(composed, styles, storage)? {
+            return Ok(true);
+        }
+        if !frame.line_wrap_squeeze
+            && stored_footnote_row_overflows(composed, para, styles, inner_width_px, frame, storage)?
+        {
+            return Ok(true);
+        }
         // [#2525] 비마스킹 대형 과밀: 저장 lineseg 이 장평 반영 실폭
         // (estimate_composed_line_width 는 ts.ratio 를 자체 반영) 기준으로도 내폭을
         // 크게(≥1.8×) 초과하면, 정당한 장평/자간 압축 범위(최소 advance 클램프 0.5×
@@ -767,7 +959,7 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
         // [#SQUEEZE] "한 줄로 입력" 칸은 과밀 저장 줄이 정상이다(36481164 「건 명」 칸:
         // 저장 한 줄 19808HU 에 글 약 1.9배 — 한컴 Print 는 한 줄에 겹쳐 찍는다). #2525 의 근거
         // (hwpx-02 5쪽 135자)는 본문 문단이라 이 예외와 겹치지 않는다.
-        for l in composed.lines.iter().filter(|_| !line_wrap_squeeze) {
+        for l in composed.lines.iter().filter(|_| !frame.line_wrap_squeeze) {
             if estimate_composed_line_width_with_storage(l, styles, storage)? > inner_width_px * 1.8
                 && !line_overflow_is_leader_fill_with_storage(l, styles, inner_width_px, storage)?
             {
@@ -817,6 +1009,72 @@ pub(crate) fn stored_rows_are_stale_with_storage<S: crate::storage::Storage>(
     })
 }
 
+/// 저장 줄의 휴먼명조 한글을 원본과 다른 글꼴 프로그램으로 재는가
+/// (`legacy_font_advances::uses_human_myeongjo_replacement_metrics`).
+fn stored_rows_hold_replaced_human_myeongjo<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    if !styles.hangul2024_layout {
+        return Ok(false);
+    }
+    // 보통 굵기의 한글은 HFT와 대체 프로그램의 전진이 모두 전각이다.
+    // 같은 휴먼명조라도 한글 HFT와 다른 영문 프로그램을 함께 쓴 문단은
+    // 2024에서 한 프로그램으로 합쳐질 때 공백·구두점과 줄 경계가 바뀐다.
+    // HCI Poppy 등 별도 영문 글꼴은 이 전환에 참여하지 않는다.
+    let mut hangul_hft = false;
+    let mut latin_replacement = false;
+    for run in composed.lines.iter().flat_map(|line| &line.runs) {
+        let hangul = run.text.chars().any(|c| ('가'..='힣').contains(&c));
+        let latin = run.lang_index == 1 && run.text.bytes().any(|b| b.is_ascii_graphic());
+        if !hangul && !latin {
+            continue;
+        }
+        let style = run.try_text_style(styles, storage)?;
+        if !crate::renderer::legacy_font_advances::uses_human_myeongjo_replacement_metrics(&style) {
+            continue;
+        }
+        if hangul && style.source_font_is_hft {
+            if style.bold {
+                return Ok(true);
+            }
+            hangul_hft = true;
+        }
+        latin_replacement |= latin && !style.source_font_is_hft;
+        if hangul_hft && latin_replacement {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 저장 줄 안에 한/글 2024 가 다른 프로그램으로 공급하는 글리프가 있는가.
+fn stored_rows_hold_resupplied_glyph<S: crate::storage::Storage>(
+    composed: &ComposedParagraph,
+    styles: &ResolvedStyleSet,
+    storage: &S,
+) -> Result<bool, S::Error> {
+    for run in composed.lines.iter().flat_map(|line| line.runs.iter()) {
+        if !run
+            .text
+            .chars()
+            .any(crate::renderer::layout::is_hancom2024_hcr_supplied_glyph)
+        {
+            continue;
+        }
+        let style = run.try_text_style(styles, storage)?;
+        if run
+            .text
+            .chars()
+            .any(|c| crate::renderer::layout::hancom2024_resupplies_glyph(&style, c))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [#7702] 저장 줄의 마지막 줄이 **한/글이 다시 나눠 앞 줄에 붙일 수 있는** 낱말 꼬리인가.
 ///
 /// 한/글이 그 문단을 저장 줄 대신 새로 나누는 경우만 본다.
@@ -861,9 +1119,10 @@ pub(crate) fn stored_last_row_is_rejoinable_word_tail_with_storage<S: crate::sto
         let Some(para_style) = styles.para_styles.get(para.para_shape_id as usize) else {
             return Ok(false);
         };
-        let recomposed_by_hancom = para_style.condense_min_space != 0
-            || para_style.head_type != crate::model::style::HeadType::None;
-        if para_style.alignment != Alignment::Justify || !recomposed_by_hancom {
+        let numbered = para_style.head_type != crate::model::style::HeadType::None;
+        if para_style.alignment != Alignment::Justify
+            || (para_style.condense_min_space == 0 && !numbered)
+        {
             return Ok(false);
         }
         let (prev, last) = (&composed.lines[n - 2], &composed.lines[n - 1]);
@@ -874,7 +1133,10 @@ pub(crate) fn stored_last_row_is_rejoinable_word_tail_with_storage<S: crate::sto
         let prev_text: String = storage.chars(prev.runs.iter().flat_map(|run| run.text.chars()))?;
         let tail_text: String = storage.chars(last.runs.iter().flat_map(|run| run.text.chars()))?;
         let tail = tail_text.trim_end();
-        !tail.is_empty()
+        // 번호 없는 문단에서 condense는 글자 폭을 줄이지 않는다.
+        // 앞줄에 줄일 낱말 공백이 있어야 저장된 꼬리의 흡수를 검토한다.
+        (numbered || prev_text.trim().contains(' '))
+            && !tail.is_empty()
             && !tail.chars().any(char::is_whitespace)
             && prev_text.chars().last().is_some_and(is_syllable)
             && tail.chars().next().is_some_and(is_syllable)

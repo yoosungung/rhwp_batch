@@ -35,6 +35,8 @@ pub struct SVGPlayer {
     current_clip_id: Option<String>,
     clip_bounds: BTreeMap<String, clipping::DeviceClipBounds>,
     source_contract: Option<source_contract::SourceContract>,
+    /// ExtTextOut 순서에 대응하는 폭 없는 공백의 장치 좌표 [x, top, bottom].
+    zero_width_spaces: VecDeque<Option<[i32; 3]>>,
 }
 
 impl SVGPlayer {
@@ -42,11 +44,32 @@ impl SVGPlayer {
         Self::default()
     }
 
+    pub(crate) fn with_zero_width_spaces(mut self, spaces: VecDeque<Option<[i32; 3]>>) -> Self {
+        self.zero_width_spaces = spaces;
+        self
+    }
+
     /// 원본 창·LOGFONT·그리기 순서를 공통 출력 장치가 소비할 때만 보존한다.
     /// 기본 SVG의 모양과 속성에는 추가 메타데이터를 방출하지 않는다.
     pub fn with_source_contract(mut self) -> Self {
         self.source_contract = Some(Default::default());
         self
+    }
+
+    /// 원본 문자 셀의 기준점을 기록한다. 실제 글꼴을 준비한 인쇄 단계에서만 소비한다.
+    fn with_text_reference(&self, text: Node, y: i16) -> Node {
+        if self.source_contract.is_none() || self.context_current.text_align_update_cp {
+            return text;
+        }
+        let edge = match self.context_current.text_align_vertical {
+            VerticalTextAlignmentMode::VTA_TOP => "top",
+            VerticalTextAlignmentMode::VTA_BOTTOM => "bottom",
+            _ => return text,
+        };
+        text.set("data-rhwp-wmf-cell-edge", edge).set(
+            "data-rhwp-wmf-reference-y",
+            self.context_current.window.to_device(0.0, f32::from(y)).1,
+        )
     }
 
     #[inline]
@@ -880,7 +903,23 @@ impl crate::wmf::converter::Player for SVGPlayer {
                 .map_err(|err| PlayError::InvalidRecord {
                     cause: err.to_string(),
                 })?;
-        let explicit = text_advances::explicit_advances(&record, font.charset, &text_content);
+        // WMF의 논리 좌표를 EMF가 기록한 장치 경계와 대조한다. TA_UPDATECP이면
+        // 레코드에 적힌 좌표를 쓰지 않으므로 그 값으로 원문을 추정하지 않는다.
+        let space_at_origin =
+            self.zero_width_spaces
+                .pop_front()
+                .flatten()
+                .is_some_and(|[x, top, bottom]| {
+                    let (device_x, device_y) = self
+                        .context_current
+                        .window
+                        .to_device(f32::from(record.x), f32::from(record.y));
+                    !self.context_current.text_align_update_cp
+                        && device_x == x as f32
+                        && (top as f32..=bottom as f32).contains(&device_y)
+                });
+        let explicit =
+            text_advances::explicit_advances(&record, font.charset, &text_content, space_at_origin);
         let point = {
             let point = PointS {
                 x: if self.context_current.text_align_update_cp {
@@ -1107,6 +1146,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
             text = text.set("filter", url_string(format!("#{id}").as_str()));
         }
 
+        let text = self.with_text_reference(text, record.y);
         self.push_element(record_number, text);
 
         Ok(self)
@@ -1694,6 +1734,7 @@ impl crate::wmf::converter::Player for SVGPlayer {
         let (text, styles) = self.object_selected.font.set_props(text, &point);
         let text = text.set("style", styles.join(""));
 
+        let text = self.with_text_reference(text, record.y_start);
         self.push_element(record_number, text);
 
         Ok(self)

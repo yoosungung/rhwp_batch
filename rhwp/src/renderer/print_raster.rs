@@ -65,6 +65,46 @@ impl PrintRasterFrame {
         self.values
     }
 
+    /// 원본 clip은 유지하고 전송된 표본 수에 비례해 그리기 높이만 늘린다.
+    pub(crate) fn with_draw_height_ratio(self, ratio: f64) -> Option<Self> {
+        let mut values = self.values;
+        values[5] = (values[5] * ratio).round();
+        Self::from_values(values)
+    }
+
+    /// 원래 그림 프레임의 장치 원점에서 잘리기 전의 전송 영역을 구한다.
+    pub(crate) fn with_image_draw_rect(self, clip: BoundingBox, draw: BoundingBox) -> Option<Self> {
+        let [page_width, page_height, left, top, width, height, _, _] = self.values;
+        let scale_x = width / clip.width;
+        let scale_y = height / clip.height;
+        let left = left + ((draw.x - clip.x) * scale_x).round();
+        let top = top + ((draw.y - clip.y) * scale_y).round();
+        let width = (draw.width * scale_x).round();
+        let height = (draw.height * scale_y).round();
+        Self::from_values([
+            page_width,
+            page_height,
+            left,
+            top,
+            width,
+            height,
+            left + width,
+            top + height,
+        ])
+    }
+
+    /// 원본 그림의 연속 행을 같은 인쇄 장치 원점에서 채운다.
+    pub(crate) fn vertical_band(self, first: u32, end: u32, rows: u32) -> Option<Self> {
+        if first >= end || end > rows {
+            return None;
+        }
+        let [pw, ph, l, top, width, height, r, bottom] = self.values;
+        let pos = |row| top + (height * (f64::from(row) / f64::from(rows))).round();
+        let start = pos(first);
+        let end = pos(end);
+        Self::from_values([pw, ph, l, start, width, end - start, r, bottom.min(end)])
+    }
+
     // 기존 rhWP sampling 선언 다음에 독립 APP15를 둔다. decoder는 이를 무시한다.
     pub(crate) fn attach(self, bytes: &mut Vec<u8>) {
         if !bytes.starts_with(&[0xff, 0xd8]) {

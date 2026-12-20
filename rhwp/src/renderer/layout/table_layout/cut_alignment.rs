@@ -15,6 +15,16 @@ impl LayoutEngine {
         let units = self.cell_units(cell, table, styles);
         let lo = start.min(units.len());
         let window = &units[lo..end.clamp(lo, units.len())];
+        if let Some(height) = self.continued_plain_child_frame_height(
+            cell,
+            &units,
+            lo,
+            lo + window.len(),
+            styles,
+            super::row_physical_band::CutHeight::Occupied,
+        ) {
+            return height;
+        }
         if window.iter().any(|unit| {
             unit.mixed_nested_fragment
                 || unit.nested_row.is_some()
@@ -29,9 +39,18 @@ impl LayoutEngine {
             let trailing = self.nested_cut_terminal_line_spacing(table, cell, window);
             window.iter().map(|unit| unit.height).sum::<f64>()
                 + self.nested_continuation_header_height(cell, &units, lo, styles)
-                - self.continued_cut_nested_atom_tail(cell, &units, lo, lo + window.len(), styles)
+                - trailing.max(self.continued_cut_nested_atom_tail(
+                    cell,
+                    &units,
+                    lo,
+                    lo + window.len(),
+                    styles,
+                ))
                 + self.mixed_nested_flow_extra_from_cut(cell, table, styles, lo, lo + window.len())
-                - trailing
+                + window
+                    .last()
+                    .and_then(|unit| unit.overlay_cut_bottom_margin())
+                    .unwrap_or(0.0)
         } else {
             0.0
         }

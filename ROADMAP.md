@@ -30,6 +30,7 @@ Tracking edwardkim/rhwp **v0.9.1**.
 > | 2026-07-25 | 1.3 | upstream `rhwp` **v0.8.0** 동기화. `rhwp-batch` 동일 버전 릴리즈. |
 > | 2026-07-26 | 1.4 | upstream `rhwp` **v0.8.2** 동기화. `rhwp-batch` 동일 버전 릴리즈. |
 > | 2026-11-03 | 1.5 | upstream `rhwp` **v0.8.7** 동기화. `rhwp-batch` 동일 버전 릴리즈. |
+> | 2026-12-21 | 1.6 | upstream `rhwp` **v0.9.3** 동기화. `rhwp-batch` 동일 버전 릴리즈. |
 
 ---
 

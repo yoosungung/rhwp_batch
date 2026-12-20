@@ -2,10 +2,12 @@ mod adapter;
 pub mod encoding;
 mod envelope;
 pub mod error;
+pub(crate) mod implicit_equation_print;
 mod reader;
 mod warnings;
 
 use crate::model::document::Document;
+use crate::model::style::ParaShape;
 
 pub use encoding::HmlEncoding;
 pub use envelope::PreservedFragment;
@@ -14,6 +16,13 @@ pub use reader::HmlLimits;
 pub use warnings::{HmlWarning, HmlWarningCode};
 
 const SIGNATURE_PROBE_LIMIT: usize = 64 * 1024;
+
+fn default_para_shape() -> ParaShape {
+    ParaShape {
+        line_spacing: 160,
+        ..Default::default()
+    }
+}
 
 pub fn detect_hml_signature(bytes: &[u8]) -> bool {
     encoding::decode_prefix(bytes, SIGNATURE_PROBE_LIMIT)

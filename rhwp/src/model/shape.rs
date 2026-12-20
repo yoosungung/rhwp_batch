@@ -5,7 +5,15 @@ use super::paragraph::Paragraph;
 use super::style::{Fill, ShapeBorderLine};
 use super::*;
 
-pub(crate) mod shadow;
+pub mod shadow;
+pub(crate) mod shadow_margin_provenance;
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct StoredHwpShapeMargin {
+    pub(crate) physical: Padding,
+    pub(crate) logical: Padding,
+    pub(crate) shadow_extent: [i16; 4],
+}
 
 /// `raw_ctrl_data` (CTRL_HEADER) 바이트 오프셋 상수.
 ///
@@ -58,6 +66,9 @@ pub struct CommonObjAttr {
     pub z_order: i32,
     /// 바깥 여백 (좌, 우, 상, 하)
     pub margin: Padding,
+    /// HWP에서 읽은 물리 여백과 그 값이 유효한 조건. 조판과 편집은 일반 여백 `margin`을 사용한다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwp_shadow_margin: Option<StoredHwpShapeMargin>,
     /// 인스턴스 ID
     pub instance_id: u32,
     /// 쪽나눔 방지 (0=off, 1=on)
@@ -111,6 +122,9 @@ pub struct CommonObjAttr {
     /// 되돌려, 원본이 `DoubleLine`/`TripleLine`/`Margin` 드롭캡으로 개체를 감싼
     /// 문단이었더라도 저장 시 드롭캡 스타일이 유실된다.
     pub drop_cap_style: DropCapStyle,
+    /// HWP5 그림 개체 CTRL_HEADER 직속 ParameterSet. 구성 요소의 CTRL_DATA와 독립적이다.
+    #[serde(skip)]
+    pub hwp5_header_ctrl_data: Option<Box<[u8]>>,
     /// 파싱된 필드 이후 추가 바이트 (라운드트립 보존용)
     pub raw_extra: Vec<u8>,
     /// HWPX `lock`(개체 잠금) 속성 보존 (#2840, #2855, #2931).
@@ -118,6 +132,14 @@ pub struct CommonObjAttr {
     /// 파서가 이 속성을 읽지 않아 직렬화 시 항상 `lock="0"`으로 하드코딩되던 문제
     /// 해소 — 수식·공용 도형·표·차트/OLE 경로에 배선한다.
     pub locked: bool,
+}
+
+impl CommonObjAttr {
+    pub(crate) fn set_locked(&mut self, locked: bool) {
+        self.locked = locked;
+        let lock_bit = 1 << 30;
+        self.attr = (self.attr & !lock_bit) | (u32::from(locked) << 30);
+    }
 }
 
 /// HWPX 개체 `numberingType` (캡션 번호 범주)
@@ -249,6 +271,24 @@ pub enum HorzAlign {
     Outside,
 }
 
+impl HorzAlign {
+    /// 안쪽·바깥쪽을 쪽 번호의 홀짝에 따라 왼쪽·오른쪽으로 푼다.
+    ///
+    /// 한/글은 제본 여백 종류와 관계없이 홀수 쪽의 안쪽을 왼쪽, 짝수 쪽의 안쪽을
+    /// 오른쪽에 둔다(바깥쪽은 반대). 쪽 번호가 아직 정해지지 않은 조판 단계는 0을
+    /// 넘기며 홀수 쪽과 같게 푼다.
+    pub fn on_page(self, page_number: u32) -> Self {
+        let even_page = page_number != 0 && page_number.is_multiple_of(2);
+        match self {
+            HorzAlign::Inside if even_page => HorzAlign::Right,
+            HorzAlign::Inside => HorzAlign::Left,
+            HorzAlign::Outside if even_page => HorzAlign::Left,
+            HorzAlign::Outside => HorzAlign::Right,
+            other => other,
+        }
+    }
+}
+
 /// 크기 기준 (너비/높이)
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub enum SizeCriterion {
@@ -275,6 +315,16 @@ pub enum TextWrap {
     TopAndBottom,
     BehindText,
     InFrontOfText,
+}
+
+impl TextWrap {
+    pub(crate) fn paint_plane(self) -> u8 {
+        match self {
+            Self::BehindText => 1,
+            Self::InFrontOfText => 3,
+            _ => 2,
+        }
+    }
 }
 
 /// 텍스트가 흐르는 방향 (attr bit 24-25)
@@ -352,7 +402,7 @@ pub struct ShapeComponentAttr {
     pub render_b: f64,
     pub render_c: f64,
     /// [#8225] 묶음 안 자식 도형의 CTRL_DATA 원본 (자식 SHAPE_COMPONENT 바로 아래 레코드, 라운드트립 보존용).
-    /// 한컴은 여기에 개체 설명 글 같은 ParameterSet 을 둔다. 맨 위 개체의 CTRL_DATA 는
+    /// 한컴은 여기에 개체 설명 글 같은 ParameterSet을 둔다. 최상위 SHAPE_COMPONENT의 CTRL_DATA는
     /// `Paragraph.ctrl_data_records` 가 갖는다.
     #[serde(skip)]
     pub ctrl_data: Option<Vec<u8>>,
@@ -433,6 +483,15 @@ impl ShapeComponentAttr {
             && self.render_sx * self.render_sy - self.render_b * self.render_c != 0.0
             && matrix != [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
     }
+
+    /// 저장된 현재 높이(HWPUNIT)를 부호 있는 값으로 읽는다.
+    ///
+    /// 사양(표 83)은 UINT32 로 적지만, 한/글은 렌더링 행렬의 세로 배율이 음수인
+    /// (세로로 뒤집힌) 개체에 `초기 높이 × 배율` 을 그대로 부호 있는 값으로 저장한다
+    /// (예: 초기 9159 × -2.995 → 0xFFFF_94D6 = -27434). 표시·조판 높이는 그 크기다.
+    pub(crate) fn signed_current_height_hu(&self) -> i32 {
+        self.current_height as i32
+    }
 }
 
 /// 그리기 개체 공통 속성
@@ -484,6 +543,9 @@ impl DrawingObjAttr {
 /// 글상자 (그리기 개체 내 텍스트)
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct TextBox {
+    /// 열기 시 글꼴 줄 높이를 복원한 경우에만 원본 글줄로 렌더링 높이를 계산한다.
+    #[serde(skip)]
+    pub font_line_heights_refreshed: bool,
     /// Text-only local HWPUNIT clipping; paragraphs remain editable and untrimmed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paint_clip: Option<Vec<super::text_clip::TextClipPath>>,
@@ -685,14 +747,58 @@ impl ShapeObject {
     /// `orgSz` 6768HU 인 글자처럼 글상자를 1284HU 줄에 놓는다(HWP5-nopassword hwpx 18쪽).
     pub fn flow_height_hu(&self) -> i32 {
         let attr = self.shape_attr();
-        let current = if attr.current_height_was_zero {
+        // 현재 크기는 회전 전 틀의 크기다. 회전한 개체의 흐름 외곽은 공통 크기
+        // (회전 뒤 외곽 상자)가 소유하므로 현재 높이를 더하지 않는다.
+        let current = if attr.current_height_was_zero || attr.rotation_angle != 0 {
             0
         } else {
-            attr.current_height as i32
+            attr.signed_current_height_hu()
+                .unsigned_abs()
+                .min(i32::MAX as u32) as i32
         };
         (self.common().height as i32)
             .max(current)
             .max(self.restricted_textbox_table_height_hu().unwrap_or(0))
+            .max(self.inline_textbox_stored_content_height_hu().unwrap_or(0))
+    }
+
+    /// 글자처럼 취급한 글상자가 저장 글줄과 위·아래 안 여백으로 차지하는 높이.
+    ///
+    /// 인쇄는 크기 보호가 없는 인라인 글상자를 내용 끝까지 늘려 그린다
+    /// (`expand_inline_textbox_to_content`). 한/글도 그 높이로 줄을 세운다 — 2009 교원능력평가
+    /// 여론조사 12쪽: 공통 높이 8657HU 인 글상자의 저장 글줄 끝 9600+1200 과 안 여백 283+283 의
+    /// 합 11366HU 가 개체만 있는 host 줄의 저장 높이와 같다. 줄 높이·기준선 정렬이 늘어난
+    /// 상자를 소비하도록 흐름 높이에 포함한다.
+    fn inline_textbox_stored_content_height_hu(&self) -> Option<i32> {
+        let common = self.common();
+        let drawing = self.drawing()?;
+        let text_box = drawing.text_box.as_ref()?;
+        let attr = &drawing.shape_attr;
+        if !common.treat_as_char
+            || common.size_protect
+            || attr.rotation_angle != 0
+            || attr.render_b != 0.0
+            || attr.render_c != 0.0
+            || text_box.list_attr & 0x07 != 0
+            || text_box.paragraphs.is_empty()
+            || text_box.paragraphs.iter().any(|para| {
+                para.line_segs.is_empty()
+                    || para.stored_text_partition_is_dirty()
+                    || para.line_segs.iter().any(|line| {
+                        line.tag & crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY
+                            != 0
+                    })
+            })
+        {
+            return None;
+        }
+        let content_end = text_box
+            .paragraphs
+            .iter()
+            .flat_map(|para| para.line_segs.iter())
+            .map(|line| line.vertical_pos.saturating_add(line.line_height))
+            .max()?;
+        content_end.checked_add(i32::from(text_box.margin_top) + i32::from(text_box.margin_bottom))
     }
 
     /// 첫 빈 앵커의 한 행 표를 글상자 안에 제한할 때 필요한 최소 프레임.
@@ -891,6 +997,30 @@ pub struct ConnectorData {
     pub raw_trailing: Vec<u8>,
 }
 
+impl ConnectorData {
+    /// 꺾인·곡선 연결선 가운데 점의 이동 축.
+    ///
+    /// 한/글처럼 끝점 사이 안쪽 제어점 둘이 같은 x에 있으면(세로 가운데 선) x로, 같은 y면 y로만 옮긴다.
+    /// 꺾임이 하나뿐이거나 두 점이 한 축에 놓이지 않으면 가운데 점이 없다.
+    pub fn midpoint_axis(&self) -> Option<char> {
+        if !self.link_type.is_stroke() && !self.link_type.is_arc() {
+            return None;
+        }
+        match self.control_points.as_slice() {
+            [_, a, b, _] if a.point_type == 2 && b.point_type == 2 => {
+                if a.x == b.x {
+                    Some('x')
+                } else if a.y == b.y {
+                    Some('y')
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 /// 사각형 개체 (HWPTAG_SHAPE_COMPONENT_RECTANGLE)
 #[derive(Debug, Default, Clone, serde::Serialize)]
 pub struct RectangleShape {
@@ -1037,6 +1167,30 @@ pub struct Caption {
     pub include_margin: bool,
     /// 문단 리스트
     pub paragraphs: Vec<Paragraph>,
+}
+
+impl Caption {
+    /// 위·아래 캡션의 '여백 부분까지 너비 확대'가 개체 왼쪽보다 앞서 여는 폭(왼쪽 바깥 여백).
+    pub fn margin_extension_left(&self, margin: &Padding) -> HwpUnit {
+        match self.direction {
+            CaptionDirection::Top | CaptionDirection::Bottom if self.include_margin => {
+                margin.left.max(0) as HwpUnit
+            }
+            _ => 0,
+        }
+    }
+
+    /// 캡션 글의 줄 폭. 한컴처럼 왼쪽·오른쪽은 캡션 크기, 위·아래는 개체 폭이고
+    /// '여백 부분까지 너비 확대'면 왼쪽·오른쪽 바깥 여백까지 넓힌다.
+    pub fn text_width(&self, object_width: HwpUnit, margin: &Padding) -> HwpUnit {
+        match self.direction {
+            CaptionDirection::Left | CaptionDirection::Right => self.width,
+            _ if self.include_margin => object_width
+                .saturating_add(margin.left.max(0) as HwpUnit)
+                .saturating_add(margin.right.max(0) as HwpUnit),
+            _ => object_width,
+        }
+    }
 }
 
 /// 캡션 방향

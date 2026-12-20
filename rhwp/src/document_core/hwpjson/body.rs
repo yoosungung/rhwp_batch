@@ -42,7 +42,22 @@ const CI_COLD: i64 = 1_668_246_628; // b"cold"
 const CI_PGNP: i64 = 1_885_826_672; // b"pgnp"
 const CI_TBL: i64 = 1_952_607_264; // b"tbl "
 const CI_GSO: i64 = 1_735_618_336; // b"gso "
-                                   // `cs[gso].rc.ci` — 도형 레코드 종류(별도 네임스페이스)
+const CI_CLK: i64 = 627_272_811; // b"%clk" — 누름틀 시작
+const CI_FIELD_END: i64 = 157_510_763; // b"\tclk" — 필드 끝(`fo` 가 시작 개체를 가리킨다)
+const CI_FN: i64 = 1_718_493_216; // b"fn  " 각주
+const CI_EN: i64 = 1_701_716_000; // b"en  " 미주
+const CI_ATNO: i64 = 1_635_020_399; // b"atno" 자동 번호
+const CI_HEAD: i64 = 1_751_474_532; // b"head" 머리말
+const CI_EQED: i64 = 1_701_930_340; // b"eqed" 수식
+const CI_BOKM: i64 = 1_651_469_165; // b"bokm" 책갈피
+const CI_TCPS: i64 = 1_952_673_907; // b"tcps" 글자 겹치기
+const CI_PGHD: i64 = 1_885_825_124; // b"pghd" 감추기
+/// 글자 안 탭의 제어 코드.
+const CC_TAB: i64 = 9;
+/// 개체 매개변수(`ps.pa`)에서 필드 이름을 담는 항목 번호(CTRL_DATA 의 이름).
+const PS_FIELD_NAME: i64 = 16_384;
+
+// `cs[gso].rc.ci` — 도형 레코드 종류(별도 네임스페이스)
 const RC_REC: i64 = 611_476_835; // b"$rec"
 
 // --- 열거표 (사양서에서 확정된 쌍은 주석에 원본 근거를 적었다) -------------
@@ -88,6 +103,40 @@ const E_NUMFORMAT: [&str; 6] = [
 const E_NOTENUM: [&str; 3] = ["CONTINUOUS", "ON_SECTION", "ON_PAGE"]; // 0 확정
 const E_FN_PLACE: [&str; 3] = ["EACH_COLUMN", "MERGED_COLUMN", "RIGHT_MOST_COLUMN"];
 const E_EN_PLACE: [&str; 2] = ["END_OF_DOCUMENT", "END_OF_SECTION"];
+// 자동 번호 종류 — 파서 `parse_num_type` 의 역(0 쪽·1 각주·2 미주·3 그림·4 표·5 수식·6 전체 쪽수)
+const E_AUTONUM_TYPE: [&str; 7] = [
+    "PAGE",
+    "FOOTNOTE",
+    "ENDNOTE",
+    "PICTURE",
+    "TABLE",
+    "EQUATION",
+    "TOTAL_PAGE",
+];
+// 자동 번호 모양 — 파서 `<hp:autoNumFormat type>` 의 역(0~7, 18=사용자 기호)
+const E_AUTONUM_FMT: [&str; 8] = [
+    "DIGIT",
+    "CIRCLED_DIGIT",
+    "ROMAN_CAPITAL",
+    "ROMAN_SMALL",
+    "LATIN_CAPITAL",
+    "LATIN_SMALL",
+    "HANGUL",
+    "HANJA",
+];
+const E_APPLYPAGE: [&str; 3] = ["BOTH", "EVEN", "ODD"]; // 파서 `parse_apply_page_type` 의 역
+
+// 글자 겹치기 — 파서 `parse_compose` 의 역
+const E_CIRCLETYPE: [&str; 7] = [
+    "CHAR",
+    "SHAPE_CIRCLE",
+    "SHAPE_REVERSAL_CIRCLE",
+    "SHAPE_RECTANGLE",
+    "SHAPE_REVERSAL_RECTANGLE",
+    "SHAPE_TRIANGLE",
+    "SHAPE_REVERSAL_TIRANGLE", // 한컴 표기 그대로(오탈자)
+];
+const E_COMPOSETYPE: [&str; 2] = ["SPREAD", "OVERLAP"];
 const E_LINETYPE: [&str; 12] = [
     "NONE",
     "SOLID",
@@ -672,6 +721,17 @@ fn emit_tc(m: &Model, ids: &mut Ids, cell: &Value) -> Result<String, String> {
 
 /// 표 칸·도형 글상자의 `hp:subList` (문단 포함).
 fn emit_sublist(m: &Model, ids: &mut Ids, head: &Value) -> Result<String, String> {
+    emit_sublist_inner(m, ids, head, false)
+}
+
+/// `emit_sublist` 본체. `use_head_size` 면 `textWidth`/`textHeight` 를 머리 `tw`/`th` 에서 읽는다
+/// (머리말은 한컴이 42520/4252 를 적는다. 표 칸·각주는 0 이라 끈다).
+fn emit_sublist_inner(
+    m: &Model,
+    ids: &mut Ids,
+    head: &Value,
+    use_head_size: bool,
+) -> Result<String, String> {
     // JSON 은 객체, HWPX 는 그 JSON 문자열을 속성에 이스케이프해 넣는다
     let metatag = getobj(head, "mt")
         .filter(|mt| !mt.is_empty())
@@ -692,8 +752,22 @@ fn emit_sublist(m: &Model, ids: &mut Ids, head: &Value) -> Result<String, String
             "linkListNextIDRef",
             av(non_empty(gets(head, "ln")).unwrap_or("0")),
         ),
-        ("textWidth", av(0)),
-        ("textHeight", av(0)),
+        (
+            "textWidth",
+            av(if use_head_size {
+                geti(head, "tw", 0)
+            } else {
+                0
+            }),
+        ),
+        (
+            "textHeight",
+            av(if use_head_size {
+                geti(head, "th", 0)
+            } else {
+                0
+            }),
+        ),
         ("hasTextRef", av(0)),
         ("hasNumRef", av(0)),
         ("metatag", metatag),
@@ -939,16 +1013,297 @@ fn emit_control(m: &Model, ids: &mut Ids, ch: &Value) -> Result<String, String> 
     let Some(o) = m.table("cs").get(control_id) else {
         return Err(format!("지원하지 않는 hwpjson control 참조: {control_id}"));
     };
+    // 필드 끝: 한/글 2020 은 ci=`	clk` 로, 다른 판(11.0.0.8808 등)은 시작과 같은 ci=`%clk` 로 적는다.
+    // 어느 쪽이든 `cc=4` 이고 `fo` 로 시작을 가리키므로 ci 보다 먼저 이것으로 가른다.
+    if is_field_end(ch, o) {
+        return emit_field_end(m, o);
+    }
     match geti(ch, "ci", 0) {
         CI_SECD => Ok(emit_secpr(m, ids, o)), // ctrl 래핑 없음(사양서 반증 확정)
         CI_COLD => Ok(emit_colpr(o)),         // ctrl 래핑 있음
         CI_PGNP => Ok(emit_pagenum(o)),       // ctrl 래핑 있음
         CI_TBL => emit_tbl(m, ids, o),
         CI_GSO => emit_gso(m, ids, o),
+        CI_CLK => Ok(emit_clickhere_begin(o)),
+        CI_FIELD_END => emit_field_end(m, o),
+        CI_FN => emit_note(m, ids, o, "footNote", "fn"),
+        CI_EN => emit_note(m, ids, o, "endNote", "en"),
+        CI_ATNO => Ok(emit_autonum(o)),
+        CI_HEAD => emit_header(m, ids, o),
+        CI_EQED => Ok(emit_equation(o)), // ctrl 래핑 없음
+        CI_BOKM => Ok(emit_bookmark(o)),
+        CI_TCPS => Ok(emit_compose(ids, o)), // ctrl 래핑 없음
+        CI_PGHD => Ok(emit_pagehiding(o)),
         ci => Err(format!(
             "지원하지 않는 hwpjson control 종류: ci={ci}, co={control_id}"
         )),
     }
+}
+
+/// 각주·미주 → `<hp:ctrl><hp:footNote|endNote number suffixChar instId><hp:subList>…`.
+/// 번호·꾸밈 문자는 안 문단의 자동 번호(`atno`)에서 읽는다(없으면 한컴 기본 번호 1, 닫는 문자 `)`=41).
+fn emit_note(m: &Model, ids: &mut Ids, o: &Value, tag: &str, key: &str) -> Result<String, String> {
+    let sl = m.table("sl");
+    let head = sl.get(gets(sub(o, key), "so")).unwrap_or(nullv());
+    let an = m
+        .sublist_paragraph_ids(gets(head, "hp"))
+        .first()
+        .and_then(|pid| sl.get(pid))
+        .and_then(|p| {
+            getarr(p, "ru")
+                .iter()
+                .flat_map(|r| getarr(r, "ch"))
+                .filter(|c| geti(c, "cc", 0) == 18)
+                .find_map(|c| m.table("cs").get(gets(c, "co")).and_then(|a| a.get("an")))
+        });
+    let first_code = |s: &str| s.chars().next().map(|c| c as u32);
+    let (num, suffix, prefix) = match an {
+        Some(a) => (
+            geti(a, "nu", 1),
+            first_code(gets(a, "ac")).unwrap_or(0),
+            first_code(gets(a, "ap")),
+        ),
+        None => (1, 41, None),
+    };
+    let a = attrs(&[
+        ("number", av(num)),
+        ("suffixChar", av(suffix)),
+        ("prefixChar", prefix.map(|p| p.to_string())),
+        ("instId", av(ids.next_inst_id())),
+    ]);
+    let body = emit_sublist(m, ids, head)?;
+    Ok(format!("<hp:ctrl><hp:{tag}{a}>{body}</hp:{tag}></hp:ctrl>"))
+}
+
+/// 자동 번호 → `<hp:ctrl><hp:autoNum num numType><hp:autoNumFormat …/></hp:autoNum></hp:ctrl>`.
+fn emit_autonum(o: &Value) -> String {
+    let an = sub(o, "an");
+    let fmt = match geti(an, "at", 0) {
+        18 => "USER_CHAR".to_string(),
+        v => enum_raw(&E_AUTONUM_FMT, v),
+    };
+    format!(
+        "<hp:ctrl><hp:autoNum num=\"{}\" numType=\"{}\">\
+         <hp:autoNumFormat type=\"{}\" userChar=\"{}\" prefixChar=\"{}\" suffixChar=\"{}\" \
+         supscript=\"{}\"/></hp:autoNum></hp:ctrl>",
+        geti(an, "nu", 1),
+        enum_raw(&E_AUTONUM_TYPE, geti(an, "nt", 0)),
+        fmt,
+        esc_attr(gets(an, "au")),
+        esc_attr(gets(an, "ap")),
+        esc_attr(gets(an, "ac")),
+        b01(getb(an, "as"))
+    )
+}
+
+/// 머리말 → `<hp:ctrl><hp:header id applyPageType><hp:subList textWidth textHeight …>`.
+/// (꼬리말은 표본이 없어 만들지 않는다 — 모르는 컨트롤로 빠진다.)
+fn emit_header(m: &Model, ids: &mut Ids, o: &Value) -> Result<String, String> {
+    let he = sub(o, "he");
+    let head = m.table("sl").get(gets(he, "so")).unwrap_or(nullv());
+    let body = emit_sublist_inner(m, ids, head, true)?;
+    Ok(format!(
+        "<hp:ctrl><hp:header id=\"{}\" applyPageType=\"{}\">{body}</hp:header></hp:ctrl>",
+        geti(he, "id", 0),
+        enum_raw(&E_APPLYPAGE, geti(he, "ap", 0))
+    ))
+}
+
+/// 수식 → `<hp:equation …>`(표처럼 `hp:ctrl` 로 감싸지 않는다). 미리보기 그림(`eq.pi`)은 안 쓴다.
+fn emit_equation(o: &Value) -> String {
+    let eq = sub(o, "eq");
+    let a = obj_common_attrs(
+        o,
+        &[
+            ("version", av(gets(eq, "ve"))),
+            ("baseLine", av(geti(eq, "bl", 85))),
+            ("textColor", av(color(geti(eq, "tc", 0)))),
+            ("baseUnit", av(geti(eq, "bu", 1000))),
+            ("lineMode", av(if getb(eq, "lm") { "LINE" } else { "CHAR" })),
+            ("font", av(gets(eq, "fn"))),
+        ],
+    );
+    let script = gets(eq, "sc");
+    let script = if script.is_empty() {
+        "<hp:script/>".to_string()
+    } else {
+        format!("<hp:script>{}</hp:script>", esc_text(script))
+    };
+    format!(
+        "<hp:equation{a}>{}{}{}{}{script}</hp:equation>",
+        emit_sz(o),
+        emit_pos(o),
+        emit_outmargin(o),
+        emit_shapecomment(o)
+    )
+}
+
+/// 책갈피 → `<hp:ctrl><hp:bookmark name/></hp:ctrl>` (이름 = `ps.pa` 첫 항목의 문자열 값).
+fn emit_bookmark(o: &Value) -> String {
+    let name = getarr(sub(o, "ps"), "pa")
+        .first()
+        .map(|p| gets(p, "va"))
+        .unwrap_or("");
+    format!(
+        "<hp:ctrl><hp:bookmark name=\"{}\"/></hp:ctrl>",
+        esc_attr(name)
+    )
+}
+
+/// 글자 겹치기 → `<hp:compose …><hp:charPr prIDRef/>…</hp:compose>`(`hp:ctrl` 로 감싸지 않는다).
+fn emit_compose(ids: &mut Ids, o: &Value) -> String {
+    let co = sub(o, "co");
+    let mut out = format!(
+        "<hp:compose circleType=\"{}\" charSz=\"{}\" composeType=\"{}\" charPrCnt=\"{}\" \
+         composeText=\"{}\">",
+        enum_raw(&E_CIRCLETYPE, geti(co, "c1", 0)),
+        geti(co, "cs", 0),
+        enum_raw(&E_COMPOSETYPE, geti(co, "c2", 0)),
+        geti(co, "pc", 0),
+        esc_attr(gets(co, "c3"))
+    );
+    for item in getarr(co, "cp") {
+        // 빈 값 = 지정 안 함 → 한컴은 4294967295
+        let r = charpr_ref(ids, gets(item, "pi")).unwrap_or(4_294_967_295);
+        out.push_str(&format!("<hp:charPr prIDRef=\"{r}\"/>"));
+    }
+    out.push_str("</hp:compose>");
+    out
+}
+
+/// 감추기 → `<hp:ctrl><hp:pageHiding hideHeader … hidePageNum/></hp:ctrl>`.
+fn emit_pagehiding(o: &Value) -> String {
+    let ph = sub(o, "ph");
+    format!(
+        "<hp:ctrl><hp:pageHiding hideHeader=\"{}\" hideFooter=\"{}\" hideMasterPage=\"{}\" \
+         hideBorder=\"{}\" hideFill=\"{}\" hidePageNum=\"{}\"/></hp:ctrl>",
+        b01(getb(ph, "hh")),
+        b01(getb(ph, "hf")),
+        b01(getb(ph, "hm")),
+        b01(getb(ph, "hb")),
+        b01(getb(ph, "hi")),
+        b01(getb(ph, "hp"))
+    )
+}
+
+/// 누름틀 시작(`%clk`) → `<hp:fieldBegin type="CLICK_HERE">`.
+///
+/// 개체 `{cc:3, ci, ps:{pa:[{na:16384, va:이름}]}, fb:{id, fi, ed, di, pa:{pr, co}}}` 에서
+/// 이름·편집 가능·수정됨·속성(Prop)·명령(Command)을 옮긴다. 명령 문자열
+/// (`Clickhere:set:N:Direction:wstring:L:안내문 HelpState:wstring:L:도움말`)의 항목은
+/// 한컴 HWPX 처럼 `stringParam` 으로도 풀어 둔다.
+fn emit_clickhere_begin(o: &Value) -> String {
+    let fb = sub(o, "fb");
+    let fpa = sub(fb, "pa");
+    let name = getarr(sub(o, "ps"), "pa")
+        .iter()
+        .find(|p| geti(p, "na", 0) == PS_FIELD_NAME)
+        .map(|p| gets(p, "va"))
+        .unwrap_or("");
+    let command = gets(fpa, "co");
+    let items = parse_field_command(command);
+    let mut params = format!(
+        "<hp:integerParam name=\"Prop\">{}</hp:integerParam>\
+         <hp:stringParam name=\"Command\">{}</hp:stringParam>",
+        geti(fpa, "pr", 0),
+        esc_text(command)
+    );
+    for (k, v) in &items {
+        params.push_str(&format!(
+            "<hp:stringParam name=\"{}\">{}</hp:stringParam>",
+            esc_attr(k),
+            esc_text(v)
+        ));
+    }
+    format!(
+        "<hp:ctrl><hp:fieldBegin id=\"{}\" type=\"CLICK_HERE\" name=\"{}\" editable=\"{}\" \
+         dirty=\"{}\" zorder=\"-1\" fieldid=\"{}\"><hp:parameters cnt=\"{}\" name=\"\">{}\
+         </hp:parameters></hp:fieldBegin></hp:ctrl>",
+        u32v(geti(fb, "id", 0)),
+        esc_attr(name),
+        b01(getb(fb, "ed")),
+        b01(getb(fb, "di")),
+        u32v(geti(fb, "fi", CI_CLK)),
+        2 + items.len(),
+        params
+    )
+}
+
+/// 필드 명령 `종류:set:길이:이름:wstring:글자수:값 이름:…` 의 `(이름, 값)` 들.
+/// 값 길이는 글자 수(UTF-16 아님, 한/글 2020 클립보드 실측: `wstring:7:TGT_DPT`). 틀리면 거기서 멈춘다.
+fn parse_field_command(command: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = command.chars().collect();
+    // 머리 `종류:set:길이:` 건너뛰기
+    let mut i = 0usize;
+    let mut colons = 0;
+    while i < chars.len() && colons < 3 {
+        if chars[i] == ':' {
+            colons += 1;
+        }
+        i += 1;
+    }
+    if colons < 3 {
+        return out;
+    }
+    loop {
+        while i < chars.len() && chars[i] == ' ' {
+            i += 1;
+        }
+        let read_to_colon = |i: &mut usize| -> Option<String> {
+            let start = *i;
+            while *i < chars.len() && chars[*i] != ':' {
+                *i += 1;
+            }
+            if *i >= chars.len() {
+                return None;
+            }
+            let s: String = chars[start..*i].iter().collect();
+            *i += 1;
+            Some(s)
+        };
+        let Some(key) = read_to_colon(&mut i) else {
+            break;
+        };
+        let Some(_ty) = read_to_colon(&mut i) else {
+            break;
+        };
+        let Some(len) = read_to_colon(&mut i).and_then(|s| s.parse::<usize>().ok()) else {
+            break;
+        };
+        if key.is_empty() || i + len > chars.len() {
+            break;
+        }
+        out.push((key, chars[i..i + len].iter().collect()));
+        i += len;
+    }
+    out
+}
+
+/// 필드 끝 → `<hp:fieldEnd>`. `fo` 가 가리키는 시작 개체의 `fb.id`·`fb.fi` 를 잇는다.
+/// 본문 제어문자 `ch`(와 그 `cs` 항목 `o`)가 필드 끝인지.
+fn is_field_end(ch: &Value, o: &Value) -> bool {
+    let ci = geti(ch, "ci", 0);
+    ci == CI_FIELD_END || (geti(ch, "cc", 0) == 4 && !gets(o, "fo").is_empty())
+}
+
+fn emit_field_end(m: &Model, o: &Value) -> Result<String, String> {
+    let begin = m
+        .table("cs")
+        .get(gets(o, "fo"))
+        .ok_or_else(|| format!("필드 끝이 가리키는 시작이 없습니다: {}", gets(o, "fo")))?;
+    if geti(begin, "ci", 0) != CI_CLK {
+        return Err(format!(
+            "지원하지 않는 hwpjson 필드 끝(시작 ci={})",
+            geti(begin, "ci", 0)
+        ));
+    }
+    let fb = sub(begin, "fb");
+    Ok(format!(
+        "<hp:ctrl><hp:fieldEnd beginIDRef=\"{}\" fieldid=\"{}\"/></hp:ctrl>",
+        u32v(geti(fb, "id", 0)),
+        u32v(geti(fb, "fi", CI_CLK))
+    ))
 }
 
 /// 원본은 구역정의 run 과 그 뒤 내용을 분리해 적는다.
@@ -969,6 +1324,19 @@ fn split_run(ch: &[Value]) -> Vec<&[Value]> {
     vec![ch]
 }
 
+/// 글자 안 탭(`{cc:9, wi, le, ty}` — 제어 표 참조 없이 바로 적힌다)을 HWPX `<hp:tab>` 으로.
+fn emit_inline_tab(c: &Value) -> Option<String> {
+    if geti(c, "cc", 0) != CC_TAB || c.get("co").is_some() {
+        return None;
+    }
+    Some(format!(
+        "<hp:t><hp:tab width=\"{}\" leader=\"{}\" type=\"{}\"/></hp:t>",
+        geti(c, "wi", 0),
+        geti(c, "le", 0),
+        geti(c, "ty", 1)
+    ))
+}
+
 fn emit_run(m: &Model, ids: &mut Ids, cp_objid: &str, ch: &[Value]) -> Result<String, String> {
     let cid = charpr_ref(ids, cp_objid);
     let has_obj = ch.iter().any(|c| c.get("t").is_none());
@@ -984,6 +1352,8 @@ fn emit_run(m: &Model, ids: &mut Ids, cp_objid: &str, ch: &[Value]) -> Result<St
             } else {
                 body.push_str(&format!("<hp:t>{}</hp:t>", esc_text(t)));
             }
+        } else if let Some(tab) = emit_inline_tab(c) {
+            body.push_str(&tab);
         } else {
             body.push_str(&emit_control(m, ids, c)?);
         }

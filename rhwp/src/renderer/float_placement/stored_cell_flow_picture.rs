@@ -3,17 +3,25 @@
 use crate::model::{
     control::Control,
     image::Picture,
-    paragraph::{LineSeg, Paragraph},
-    shape::{TextWrap, VertRelTo},
+    paragraph::{ColumnBreakType, LineSeg, Paragraph},
+    shape::{CaptionDirection, SizeCriterion, TextWrap, VertAlign, VertRelTo},
 };
 
 pub(crate) struct StoredCellFlowPictureFrame {
     pub top_hu: i32,
     pub bottom_hu: i32,
+    /// 다음 문단의 첫 저장 줄이 이 그림 바닥에서 시작한다(뒤 문단이 띠를 닫는다).
+    pub closed_by_next_line: bool,
+    leading_top_caption: bool,
+}
+
+pub(crate) struct StoredCellFlowPictureExtent {
+    pub content_end_hu: i32,
+    pub leading_top_caption: bool,
 }
 
 /// 앞 내용 또는 다음 저장 글줄이 닫는 실제 셀 그림은 같은 흐름 원점을 쓴다.
-/// 그림이 밀어낸 빈 앵커, 재조판 줄, 저장 리셋과 캡션은 이 계약의 근거가 아니다.
+/// 그림이 밀어낸 빈 앵커, 재조판 줄과 저장 리셋은 이 계약의 근거가 아니다.
 pub(crate) fn stored_cell_flow_picture_frame(
     paragraphs: &[Paragraph],
     index: usize,
@@ -23,7 +31,6 @@ pub(crate) fn stored_cell_flow_picture_frame(
     let para = paragraphs.get(index)?;
     let common = &picture.common;
     if !stored_layout
-        || picture.caption.is_some()
         || common.treat_as_char
         || !common.flow_with_text
         || !matches!(common.text_wrap, TextWrap::TopAndBottom)
@@ -49,21 +56,96 @@ pub(crate) fn stored_cell_flow_picture_frame(
     // 하나의 저장 흐름을 소유한다. 그림만 셀 중앙에 다시 정렬하면 뒤 글줄 높이의
     // 절반만큼 그림이 내려간다. 음수 offset은 이 비겹침 흐름의 앞 공간이 아니다.
     let height_hu = i32::try_from(common.height).ok()?;
+    if let Some(caption) = &picture.caption {
+        // 위 캡션을 포함한 그림 띠가 바로 다음 저장 줄에서 끝나면 그림과
+        // 뒤 문단은 같은 저장 묶음이다. 폭 없는 그림 호스트는 띠 안의
+        // 표시 위치일 뿐, 캡션 위에 별도로 예약할 글줄이 아니다.
+        let host = &para.line_segs[0];
+        let [caption_para] = caption.paragraphs.as_slice() else {
+            return None;
+        };
+        let [caption_line] = caption_para.line_segs.as_slice() else {
+            return None;
+        };
+        let next = paragraphs.get(1)?;
+        if index != 0
+            || caption.direction != CaptionDirection::Top
+            || caption_para.text.trim().is_empty()
+            || !caption_para.controls.is_empty()
+            || caption_para.stored_text_partition_is_dirty()
+            || caption_line.vertical_pos != 0
+            || caption_line.line_height <= 0
+            || caption_line.tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0
+            || !para.text.trim().is_empty()
+            || para.controls.len() != 1
+            || host.segment_width != 0
+            || host.line_height <= 0
+            || common.allow_overlap
+            || common.vert_align != VertAlign::Top
+            || common.margin.top != 0
+            || common.margin.bottom != 0
+            || paragraphs
+                .iter()
+                .any(|p| p.column_type != ColumnBreakType::None)
+            || paragraphs[1..].iter().any(|p| !p.controls.is_empty())
+            || !paragraphs[1..].iter().any(|p| !p.text.trim().is_empty())
+        {
+            return None;
+        }
+        let top_hu = super::topbottom_flow_vertical_offset_hu(common);
+        let picture_top_hu = caption_line
+            .line_height
+            .checked_add(i32::from(caption.spacing))?
+            .checked_add(top_hu)?;
+        let bottom_hu = picture_top_hu.checked_add(height_hu)?;
+        if height_hu <= 0
+            || host.vertical_pos.checked_add(host.line_height)? > picture_top_hu
+            || next.line_segs[0].vertical_pos != bottom_hu
+        {
+            return None;
+        }
+        return Some(StoredCellFlowPictureFrame {
+            top_hu,
+            bottom_hu,
+            closed_by_next_line: true,
+            leading_top_caption: true,
+        });
+    }
+    let host = &para.line_segs[0];
+    let top_without_overlap = !common.allow_overlap
+        && common.vert_align == VertAlign::Top
+        && common.margin.top == 0
+        && common.margin.bottom == 0;
     let first_closed_frame = index == 0
         && para.text.trim().is_empty()
         && para.controls.len() == 1
-        && para.line_segs[0].vertical_pos == 0
-        && !common.allow_overlap
-        && common.vert_align == crate::model::shape::VertAlign::Top
-        && common.margin.top == 0
-        && common.margin.bottom == 0
+        && host.vertical_pos == 0
+        && top_without_overlap
         && paragraphs.get(1).is_some_and(|next| {
             !next.text.trim().is_empty()
                 && next.controls.is_empty()
                 && super::topbottom_flow_vertical_offset_hu(common).checked_add(height_hu)
                     == Some(next.line_segs[0].vertical_pos)
         });
+    // 호스트 줄 원점 + 양수 오프셋 + 그림 높이 = 다음 문단의 첫 저장 줄이면 그 그림 띠는
+    // 뒤 문단이 닫는다. 호스트에 글이 있든 뒤 문단이 글자처럼 취급 그림 줄이든 같은 흐름이다.
+    let signed_offset = super::signed_hwpunit(common.vertical_offset);
+    let closed_by_next_line = signed_offset >= 0
+        && top_without_overlap
+        && para
+            .controls
+            .iter()
+            .filter(|c| matches!(c, Control::Picture(p) if !p.common.treat_as_char))
+            .count()
+            == 1
+        && paragraphs.get(index + 1).is_some_and(|next| {
+            host.vertical_pos
+                .checked_add(signed_offset)
+                .and_then(|top| top.checked_add(height_hu))
+                == Some(next.line_segs[0].vertical_pos)
+        });
     if !first_closed_frame
+        && !closed_by_next_line
         && !paragraphs[..index].iter().any(|p| {
             !p.text.trim().is_empty()
                 || p.controls
@@ -73,24 +155,66 @@ pub(crate) fn stored_cell_flow_picture_frame(
     {
         return None;
     }
-    let offset = if first_closed_frame {
+    // 앞 글줄의 전진이 칸의 마지막 빈 그림 호스트를 열면, 음수 위치는
+    // 앞 글줄이 차지한 흐름을 되감지 않는다. 농촌진흥청 2025 업무계획 21쪽.
+    let opens_after_text = signed_offset < 0
+        && top_without_overlap
+        && !common.affect_line_spacing
+        && common.width_criterion == SizeCriterion::Absolute
+        && common.height_criterion == SizeCriterion::Absolute
+        && index + 1 == paragraphs.len()
+        && para.column_type == ColumnBreakType::None
+        && para.text.trim().is_empty()
+        && matches!(para.controls.as_slice(), [Control::Picture(_)])
+        && host.text_start == 0
+        && host.line_height > 0
+        && host.segment_width == 0
+        && !host.is_first_line_of_page()
+        && !host.is_first_line_of_column()
+        && paragraphs[..index].last().is_some_and(|previous| {
+            let [line] = previous.line_segs.as_slice() else {
+                return false;
+            };
+            previous.column_type == ColumnBreakType::None
+                && !previous.text.trim().is_empty()
+                && previous.controls.is_empty()
+                && line.text_start == 0
+                && line.segment_width > 0
+                && line.line_height > 0
+                && line.line_spacing >= 0
+                && line
+                    .vertical_pos
+                    .checked_add(line.line_height)
+                    .and_then(|end| end.checked_add(line.line_spacing))
+                    == Some(host.vertical_pos)
+        });
+    let offset = if first_closed_frame || opens_after_text {
         super::topbottom_flow_vertical_offset_hu(common)
     } else {
-        super::signed_hwpunit(common.vertical_offset)
+        signed_offset
     };
-    let top_hu = para.line_segs[0].vertical_pos.checked_add(offset)?;
+    let top_hu = host.vertical_pos.checked_add(offset)?;
     let bottom_hu = top_hu.checked_add(height_hu)?;
     if top_hu < 0 || bottom_hu <= top_hu {
         return None;
     }
-    Some(StoredCellFlowPictureFrame { top_hu, bottom_hu })
+    Some(StoredCellFlowPictureFrame {
+        top_hu,
+        bottom_hu,
+        // [#10466] 첫 빈 호스트의 그림 띠도 다음 본문이 닫는다. 음수 오프셋은 0 으로 본
+        // 바닥에서 다음 저장 줄이 시작하므로, 띠만 정렬하면 뒤 글줄 높이의 절반만큼 내려간다.
+        closed_by_next_line: closed_by_next_line || first_closed_frame,
+        leading_top_caption: false,
+    })
 }
 
-pub(crate) fn stored_cell_flow_picture_extent_hu(
+pub(crate) fn stored_cell_flow_picture_extent(
     paragraphs: &[Paragraph],
     stored_layout: bool,
-) -> Option<i32> {
-    paragraphs
+) -> Option<StoredCellFlowPictureExtent> {
+    let mut closed_by_next_line = false;
+    let mut leading_top_caption = false;
+    let picture_end = paragraphs
         .iter()
         .enumerate()
         .flat_map(|(index, para)| {
@@ -99,8 +223,22 @@ pub(crate) fn stored_cell_flow_picture_extent_hu(
                     return None;
                 };
                 stored_cell_flow_picture_frame(paragraphs, index, picture, stored_layout)
-                    .map(|frame| frame.bottom_hu)
             })
         })
-        .max()
+        .map(|frame| {
+            closed_by_next_line |= frame.closed_by_next_line;
+            leading_top_caption |= frame.leading_top_caption;
+            frame.bottom_hu
+        })
+        .max()?;
+    // 뒤 문단이 그림 띠를 닫은 칸은 줄 전진의 합이 띠를 세지 못한다. 같은 저장 사다리의
+    // 마지막 줄 끝이 칸 내용의 끝이다(프레임 인증이 사다리의 온전함과 단조 증가를 확인했다).
+    let content_end = closed_by_next_line
+        .then(|| super::stored_cell_content_extent_hu(paragraphs))
+        .flatten()
+        .unwrap_or(picture_end);
+    Some(StoredCellFlowPictureExtent {
+        content_end_hu: picture_end.max(content_end),
+        leading_top_caption,
+    })
 }

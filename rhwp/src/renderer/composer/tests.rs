@@ -284,6 +284,7 @@ fn context_display_overlay_preserves_frame_style_partitions_around_the_field() {
             space_metric: crate::renderer::composer::SpaceMetric::Stored,
             regenerated_font_metrics: false,
             literal_figure_space: false,
+            unpaired_low_surrogate: false,
             literal_soft_hyphen: false,
             ..stale.clone()
         },
@@ -377,14 +378,14 @@ fn modest_field_fill_reflows_a_geometry_matching_stored_partition() {
     let mut clean_probe = para.clone();
     clean_probe.replace_line_segs(clean_probe.line_segs.clone());
     let clean_composed = compose_paragraph(&clean_probe);
+    let mut clean_frame = ParagraphBox::content(0..width_hwp).frame(0);
     assert!(!stored_rows_are_stale(
         &clean_composed,
         &clean_probe,
         inner_width,
         &styles,
-        false
+        &clean_frame
     ));
-    let mut clean_frame = ParagraphBox::content(0..width_hwp).frame(0);
     assert!(matches!(
         line_breaking::resolve_stored_line_segs_in_frame(
             &clean_probe,
@@ -400,12 +401,12 @@ fn modest_field_fill_reflows_a_geometry_matching_stored_partition() {
         Some(line_breaking::StoredRowResolution::Stored)
     ));
 
-    let stale = stored_rows_are_stale(&composed, &para, inner_width, &styles, false);
+    let mut dirty_frame = ParagraphBox::content(0..width_hwp).frame(0);
+    let stale = stored_rows_are_stale(&composed, &para, inner_width, &styles, &dirty_frame);
     assert!(
         stale,
         "the mutation bit, not overflow magnitude, is decisive"
     );
-    let mut dirty_frame = ParagraphBox::content(0..width_hwp).frame(0);
     assert!(matches!(
         line_breaking::resolve_stored_line_segs_in_frame(
             &para,
@@ -1248,6 +1249,7 @@ fn test_split_runs_by_lang_korean_english() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     }];
     let result = split_runs_by_lang(runs);
@@ -1276,6 +1278,7 @@ fn test_split_runs_by_lang_no_split() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     }];
     let result = split_runs_by_lang(runs);
@@ -1300,6 +1303,7 @@ fn test_split_runs_by_lang_space_follows_prev() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     }];
     let result = split_runs_by_lang(runs);
@@ -1328,6 +1332,7 @@ fn test_split_runs_by_lang_empty() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     }];
     let result = split_runs_by_lang(runs);
@@ -1351,6 +1356,7 @@ fn test_split_runs_by_lang_english_only() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     }];
     let result = split_runs_by_lang(runs);
@@ -1370,6 +1376,8 @@ fn test_is_lang_neutral() {
     assert!(!is_lang_neutral('A'));
     assert!(!is_lang_neutral('가'));
     assert!(!is_lang_neutral('漢'));
+    // 이체자 선택자는 기저 한자의 언어 슬롯을 따른다.
+    assert!(is_lang_neutral('\u{E0100}'));
 }
 
 /// 언어 인식 리플로우: 한국어+영어 혼합 문단
@@ -1459,6 +1467,7 @@ fn test_estimate_composed_line_width() {
             space_metric: crate::renderer::composer::SpaceMetric::Stored,
             regenerated_font_metrics: false,
             literal_figure_space: false,
+            unpaired_low_surrogate: false,
             literal_soft_hyphen: false,
         }],
         line_height: 400,
@@ -1960,6 +1969,7 @@ fn test_555_effective_text_for_metrics_uses_display_text_when_present() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     };
     let effective = super::effective_text_for_metrics(&run);
@@ -1989,6 +1999,7 @@ fn test_555_effective_text_for_metrics_multi_jamo_cluster() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     };
     let effective = super::effective_text_for_metrics(&run);
@@ -2019,6 +2030,7 @@ fn test_555_effective_text_for_metrics_no_display_text_falls_back_to_text() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     };
     let effective = super::effective_text_for_metrics(&run);
@@ -2050,6 +2062,7 @@ fn test_677_effective_text_for_metrics_preserves_f081c_filler() {
         space_metric: crate::renderer::composer::SpaceMetric::Stored,
         regenerated_font_metrics: false,
         literal_figure_space: false,
+        unpaired_low_surrogate: false,
         literal_soft_hyphen: false,
     };
     let effective = super::effective_text_for_metrics(&run);
@@ -2084,11 +2097,9 @@ fn test_expand_hancom_relationship_line_pua_to_box_drawing() {
     );
 }
 
-/// #3486 — legacy 한컴 제품명은 raw HWP의 옛자모를 보존하면서 PDF와 같은
-/// 현대 product spelling으로만 표시한다. 보통 옛한글 낱말은 건드리지 않는다.
 #[test]
-fn legacy_hancom_product_names_use_display_projection_only() {
-    let text = "ᄒᆞᆫ글, ᄒᆞᆫ메일, ᄒᆞᆫ팩스, ᄒᆞᆫ소프트, ᄒᆞᆫ겨울";
+fn product_names_preserve_the_written_hangul_vowel() {
+    let text = "ᄒᆞᆫ글, ᄒᆞᆫ메일, ᄒᆞᆫ팩스, ᄒᆞᆫ소프트, ᄒᆞᆫ겨울, 한글";
     let char_count = text.chars().count();
     let para = Paragraph {
         text: text.to_string(),
@@ -2110,17 +2121,11 @@ fn legacy_hancom_product_names_use_display_projection_only() {
     let composed = compose_paragraph(&para);
     let run = &composed.lines[0].runs[0];
     assert_eq!(run.text, text, "원문 IR은 바꾸지 않는다");
-    assert_eq!(
-        run.display_text.as_deref(),
-        Some("한글, 한메일, 한팩스, 한소프트, ᄒᆞᆫ겨울"),
-        "닫힌 legacy 제품명 어휘만 한컴 PDF 표기처럼 투영한다"
-    );
+    assert_eq!(run.display_text.as_deref().unwrap_or(&run.text), text);
 }
 
-/// #3486 — 제품명은 HWP line-seg나 글자모양 경계에서 나뉠 수 있다. `ᄒᆞᆫ`과
-/// 뒤의 `글`이 다른 run이어도 첫 run에만 `한`을 투영해 model offset은 유지한다.
 #[test]
-fn legacy_hancom_product_projection_survives_line_boundary() {
+fn product_names_keep_source_jamo_and_offsets_at_a_stored_line_break() {
     let text = "ᄒᆞᆫ글";
     let para = Paragraph {
         text: text.to_string(),
@@ -2150,10 +2155,8 @@ fn legacy_hancom_product_projection_survives_line_boundary() {
     let composed = compose_paragraph(&para);
     assert_eq!(composed.lines.len(), 2);
     assert_eq!(composed.lines[0].runs[0].text, "ᄒᆞᆫ");
-    assert_eq!(
-        composed.lines[0].runs[0].display_text.as_deref(),
-        Some("한")
-    );
+    assert_eq!(composed.lines[0].runs[0].display_text, None);
+    assert_eq!(composed.lines[1].char_start, 3);
     assert_eq!(composed.lines[1].runs[0].text, "글");
     assert_eq!(composed.lines[1].runs[0].display_text, None);
 }
@@ -2179,6 +2182,7 @@ fn test_kbu1_line_start_forbidden_retraction() {
             space_metric: crate::renderer::composer::SpaceMetric::Stored,
             regenerated_font_metrics: false,
             literal_figure_space: false,
+            unpaired_low_surrogate: false,
             literal_soft_hyphen: false,
         }],
         line_height: 400,
@@ -2557,4 +2561,37 @@ fn recalculating_vpos_keeps_the_room_of_a_paragraph_without_stored_lines() {
     recalculate_section_vpos(&mut paragraphs, 0, None, Some(1600), &styles, 96.0, false);
     assert_eq!(paragraphs[2].line_segs[0].vertical_pos, 5200);
     assert_eq!(paragraphs[3].line_segs[0].vertical_pos, 6800);
+
+    let mut edited = lined(0);
+    edited.line_segs.push(line(1600));
+    let paragraphs = vec![
+        edited,
+        lined(1600),
+        lined(0), // Stored reset on the next page.
+        Paragraph::default(),
+        lined(3600),
+        lined(8000),
+        lined(9600),
+    ];
+    let positions = |paragraphs: &[Paragraph]| {
+        paragraphs
+            .iter()
+            .filter_map(|paragraph| paragraph.line_segs.first().map(|line| line.vertical_pos))
+            .collect::<Vec<_>>()
+    };
+    let mut single_edit = paragraphs.clone();
+    recalculate_section_vpos(&mut single_edit, 0, None, Some(1600), &styles, 96.0, false);
+    assert_eq!(positions(&single_edit), [0, 3200, 0, 3600, 8000, 9600]);
+
+    let mut range_edit = paragraphs;
+    recalculate_section_vpos(
+        &mut range_edit,
+        0,
+        Some(5..6),
+        Some(1600),
+        &styles,
+        96.0,
+        false,
+    );
+    assert_eq!(positions(&range_edit), [0, 3200, 0, 3600, 5200, 6800]);
 }

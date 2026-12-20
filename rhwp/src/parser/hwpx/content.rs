@@ -8,6 +8,37 @@ use quick_xml::Reader;
 
 use super::HwpxError;
 
+/// Byte range of the package's direct metadata child (or a detached metadata
+/// block). Use XML event boundaries so comments, CDATA and quoted attribute
+/// values cannot truncate the bytes retained by the editor and serializer.
+pub(crate) fn metadata_range(xml: &str) -> Option<(usize, usize)> {
+    let mut reader = Reader::from_str(xml);
+    let mut in_package = false;
+    loop {
+        let start = reader.buffer_position() as usize;
+        let event = reader.read_event().ok()?;
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Start(tag) if !in_package && tag.name().as_ref() == "opf:package" => {
+                in_package = true;
+            }
+            Event::Start(tag) | Event::Empty(tag) => {
+                if !empty {
+                    reader.read_to_end(tag.name()).ok()?;
+                }
+                if tag.name().as_ref() == "opf:metadata" {
+                    return Some((start, reader.buffer_position() as usize));
+                }
+                if !in_package {
+                    return None;
+                }
+            }
+            Event::End(_) | Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
 /// 패키지 내 파일 항목
 #[derive(Debug, Clone)]
 pub struct PackageItem {
@@ -188,27 +219,8 @@ fn collect_section_master_pages(
         }
     }
 
-    if groups.iter().all(|group| group.is_empty()) {
-        let mut master_pages: Vec<String> = all_items
-            .iter()
-            .filter(|(_, href, media_type, _)| {
-                media_type == "application/xml" && href.to_ascii_lowercase().contains("masterpage")
-            })
-            .map(|(_, href, _, _)| href.clone())
-            .collect();
-        master_pages.sort();
-
-        if !master_pages.is_empty() {
-            let chunk = master_pages.len().div_ceil(section_files.len());
-            for (section_idx, group) in groups.iter_mut().enumerate() {
-                let start = section_idx * chunk;
-                let end = ((section_idx + 1) * chunk).min(master_pages.len());
-                if start < end {
-                    group.extend_from_slice(&master_pages[start..end]);
-                }
-            }
-        }
-    }
+    // 마지막 구역 뒤의 바탕쪽은 매니페스트 순서만으로 소속을 정할 수 없다.
+    // 명시 idRef는 별도로 해석하므로, 남은 항목을 구역별로 균등 배정하지 않는다.
 
     groups
 }

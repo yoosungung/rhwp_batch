@@ -258,6 +258,10 @@ pub struct SectionSeal {
     pub model_digest: [u8; 32],
     /// 봉인 시점 `raw_stream` 바이트의 다이제스트.
     pub raw_digest: [u8; 32],
+    /// 비배포 HWP에서 읽은 ViewText 본문인지 표시한다.
+    pub from_viewtext: bool,
+    /// Source-owned cell metrics survive a rewrite of the section's wire records.
+    pub preserves_source_line_cache: bool,
 }
 
 /// Section 모델 상태의 다이제스트 — raw 캐시 필드는 전수 구조분해로 뺀다.
@@ -290,9 +294,19 @@ pub fn section_model_digest(section: &crate::model::document::Section) -> [u8; 3
 impl crate::model::document::Section {
     /// 파싱(+로드 픽스업) 완료 시점에 호출 — raw 캐시가 있으면 봉인한다.
     pub fn seal_raw_provenance(&mut self) {
+        let from_viewtext = self
+            .raw_provenance
+            .as_ref()
+            .is_some_and(|seal| seal.from_viewtext);
+        let preserves_source_line_cache = self
+            .raw_provenance
+            .as_ref()
+            .is_some_and(|seal| seal.preserves_source_line_cache);
         self.raw_provenance = self.raw_stream.as_ref().map(|raw| SectionSeal {
             model_digest: section_model_digest(self),
             raw_digest: bytes_digest(raw),
+            from_viewtext,
+            preserves_source_line_cache,
         });
     }
 
@@ -316,7 +330,17 @@ impl crate::model::document::Section {
 /// `serialize_ole_data` 의 모델 경로가 소비하는 필드가 판정 범위다 — 그 밖의
 /// 필드 변경은 이 레코드의 바이트에 영향을 주지 않으므로 raw 를 유지한다.
 pub fn ole_payload_digest(ole: &crate::model::shape::OleShape) -> [u8; 32] {
-    record_digest(&(ole.extent_x, ole.extent_y, ole.bin_data_id))
+    // [#9893] 26바이트 레코드의 테두리 색·두께·속성도 payload 필드다. 빠지면 테두리만
+    // 바꾼 편집에서 봉인이 맞아 옛 레코드가 그대로 쓰였다.
+    let border = &ole.drawing.border_line;
+    record_digest(&(
+        ole.extent_x,
+        ole.extent_y,
+        ole.bin_data_id,
+        border.color,
+        border.width,
+        border.attr,
+    ))
 }
 
 /// [#4495] 하위 raw 레코드를 가진 컨트롤 전부를 깊이 우선으로 봉인한다.
@@ -402,6 +426,9 @@ fn seal_raw_bearing_controls(paragraphs: &mut [crate::model::paragraph::Paragrap
                     }
                 }
                 Control::Equation(eq) => {
+                    if let Some(caption) = &mut eq.caption {
+                        walk_caption(caption);
+                    }
                     if !eq.raw_ctrl_data.is_empty() {
                         eq.raw_ctrl_seal = Some(record_digest(&eq.common));
                     }
@@ -444,8 +471,23 @@ impl crate::model::document::Document {
         }
         self.seal_section_tail_provenance();
         self.seal_loaded_memo_tails();
-        for section in &mut self.sections {
+        let source_line_caches: Vec<_> = self
+            .sections
+            .iter()
+            .map(|section| {
+                section.raw_stream.as_deref().is_some_and(|body| {
+                    self.provenance.format == crate::model::provenance::SourceFormat::Hwp5
+                        && !crate::model::line_seg_tags::owns_managed_cache(self, body)
+                })
+            })
+            .collect();
+        for (section, preserves_source_line_cache) in
+            self.sections.iter_mut().zip(source_line_caches)
+        {
             section.seal_raw_provenance();
+            if let Some(seal) = &mut section.raw_provenance {
+                seal.preserves_source_line_cache = preserves_source_line_cache;
+            }
         }
     }
 

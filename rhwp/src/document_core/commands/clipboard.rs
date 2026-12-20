@@ -252,6 +252,36 @@ fn drop_fixed_controls_after(para: &mut Paragraph, end: usize) {
     }
 }
 
+/// 셀 문단에 붙일 캐럿. 글자 자리이거나, 글자처럼 취급한 개체도 한 칸으로 센 논리 자리다.
+#[derive(Clone, Copy)]
+pub(super) enum CellCaret {
+    Text(usize),
+    Logical(usize),
+}
+
+impl CellCaret {
+    /// `split_at` 이 받는 자리. 글자 자리는 그 자리 개체 앞이다.
+    fn split_offset(self, para: &Paragraph) -> Result<usize, HwpError> {
+        match self {
+            CellCaret::Text(offset) => Ok(text_to_split_logical_offset(para, offset, false)),
+            CellCaret::Logical(logical) => {
+                caret_text_offset(para, logical)?;
+                Ok(logical)
+            }
+        }
+    }
+}
+
+/// 논리 캐럿의 (글자 자리, 그 자리 개체 뒤인지). 문단 논리 길이를 넘으면 거절한다.
+fn caret_text_offset(para: &Paragraph, logical: usize) -> Result<(usize, bool), HwpError> {
+    if logical > logical_paragraph_length(para) {
+        return Err(HwpError::RenderError(
+            "붙일 캐럿 위치를 확인해 주세요".into(),
+        ));
+    }
+    Ok(logical_to_text_offset(para, logical))
+}
+
 pub(super) fn clip_paragraph_text_range_for_clipboard(
     source: &Paragraph,
     start_char_offset: usize,
@@ -394,6 +424,30 @@ impl DocumentCore {
             .as_ref()
             .map(|c| c.plain_text.clone())
             .unwrap_or_default()
+    }
+
+    /// Export the exact fragment copied by the caret-aware selection API.
+    pub fn get_clipboard_html_native(&self) -> String {
+        let mut html = String::from("<html><body>\n<!--StartFragment-->\n");
+        if let Some(clipboard) = &self.clipboard {
+            for para in &clipboard.paragraphs {
+                let length = para.text.chars().count();
+                let mut start = 0;
+                for (control, offset) in para.controls.iter().zip(para.control_text_positions()) {
+                    let end = offset.min(length);
+                    if start < end {
+                        html.push_str(&self.paragraph_to_html(para, Some(start), Some(end)));
+                    }
+                    html.push_str(&self.control_to_html(control, 0));
+                    start = end;
+                }
+                if start < length || para.controls.is_empty() {
+                    html.push_str(&self.paragraph_to_html(para, Some(start), Some(length)));
+                }
+            }
+        }
+        html.push_str("<!--EndFragment-->\n</body></html>");
+        html
     }
 
     /// 내부 클립보드를 초기화한다.
@@ -753,6 +807,64 @@ impl DocumentCore {
         )))
     }
 
+    /// cellPath가 가리키는 셀의 논리 캐럿(글자와 글자처럼 취급한 개체가 한 칸씩) 범위를 내부
+    /// 클립보드에 복사한다. 수식처럼 글자 자리를 같이 쓰는 개체의 앞뒤를 가른다: 개체 바로 뒤에서
+    /// 시작한 선택은 그 개체를 담지 않고, 바로 앞에서 끝난 선택도 담지 않는다(한/글 12.30 셀과 같다).
+    pub fn copy_selection_in_cell_by_path_logical_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        start_cell_para_idx: usize,
+        start_logical: usize,
+        end_cell_para_idx: usize,
+        end_logical: usize,
+    ) -> Result<String, HwpError> {
+        if path.is_empty() {
+            return Err(HwpError::RenderError("경로가 비어있습니다".to_string()));
+        }
+        if start_cell_para_idx > end_cell_para_idx
+            || (start_cell_para_idx == end_cell_para_idx && start_logical > end_logical)
+        {
+            return Err(HwpError::RenderError(
+                "복사할 논리 범위가 올바르지 않습니다".into(),
+            ));
+        }
+        let mut clip_paragraphs = Vec::new();
+        for cell_para_idx in start_cell_para_idx..=end_cell_para_idx {
+            let mut para_path = path.to_vec();
+            para_path.last_mut().unwrap().2 = cell_para_idx;
+            let para = self.resolve_paragraph_by_path(section_idx, parent_para_idx, &para_path)?;
+            let length = logical_paragraph_length(para);
+            let from = if cell_para_idx == start_cell_para_idx {
+                start_logical
+            } else {
+                0
+            };
+            let to = if cell_para_idx == end_cell_para_idx {
+                end_logical
+            } else {
+                length
+            };
+            if from > length || to > length {
+                return Err(HwpError::RenderError(
+                    "복사할 논리 범위가 올바르지 않습니다".into(),
+                ));
+            }
+            let mut end = logical_to_text_offset(para, to);
+            // 문단 끝에서 끝나면 글자 자리 복사처럼 끝에 붙은 개체도 담는다.
+            if to == length {
+                end.1 = true;
+            }
+            clip_paragraphs.push(clip_paragraph_caret_range_for_clipboard(
+                para,
+                logical_to_text_offset(para, from),
+                end,
+            ));
+        }
+        Ok(self.store_clipboard(clip_paragraphs))
+    }
+
     /// 컨트롤 객체(표, 이미지, 도형)를 내부 클립보드에 복사한다.
     pub fn copy_control_native(
         &mut self,
@@ -770,10 +882,72 @@ impl DocumentCore {
             .get(control_idx)
             .ok_or_else(|| HwpError::RenderError(format!("컨트롤 {} 범위 초과", control_idx)))?;
 
+        let clip_para = Self::control_clip_paragraph(para, control_idx, control.clone());
+        let plain_text = match control {
+            Control::Table(_) => "[표]".to_string(),
+            Control::Picture(_) => "[그림]".to_string(),
+            Control::Shape(_) => "[도형]".to_string(),
+            _ => "[컨트롤]".to_string(),
+        };
+        self.set_control_clipboard(clip_para, plain_text.clone(), copied_table_text_reflowed);
+        Ok(super::super::helpers::json_ok_with(&format!(
+            "\"text\":\"{}\"",
+            plain_text
+        )))
+    }
+
+    /// Copy selected cells from a top-level or nested table into the normal clipboard.
+    pub fn copy_table_cell_range_native(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        cell_path: &[(usize, usize, usize)],
+        range: [u16; 4],
+    ) -> Result<String, HwpError> {
+        let [start_row, start_col, end_row, end_col] = range;
+        let (&(control_idx, _, _), owner_path) = cell_path
+            .split_last()
+            .ok_or_else(|| HwpError::RenderError("표 경로가 비어 있습니다".to_string()))?;
+        let source = self.resolve_table_by_path(section_idx, para_idx, cell_path)?;
+        let table = source
+            .copy_cell_range(start_row, start_col, end_row, end_col)
+            .map_err(HwpError::RenderError)?;
+        let mut rows = Vec::with_capacity(table.row_count as usize);
+        for row in 0..table.row_count {
+            let mut columns = Vec::with_capacity(table.col_count as usize);
+            for col in 0..table.col_count {
+                let cell = table
+                    .cell_index_at(row, col)
+                    .and_then(|index| table.cells.get(index));
+                columns.push(
+                    cell.filter(|cell| cell.row == row && cell.col == col)
+                        .map(|cell| {
+                            cell.paragraphs
+                                .iter()
+                                .map(|p| p.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_default(),
+                );
+            }
+            rows.push(columns.join("\t"));
+        }
+        let plain_text = rows.join("\n");
+        let para = self.resolve_control_para(section_idx, para_idx, owner_path)?;
+        let clip_para =
+            Self::control_clip_paragraph(para, control_idx, Control::Table(Box::new(table)));
+        let copied_table_text_reflowed = owner_path.is_empty()
+            && self.table_text_reflowed_path_exists(section_idx, para_idx, control_idx);
+        self.set_control_clipboard(clip_para, plain_text, copied_table_text_reflowed);
+        Ok("{\"ok\":true}".to_string())
+    }
+
+    fn control_clip_paragraph(para: &Paragraph, control_idx: usize, control: Control) -> Paragraph {
         // 컨트롤을 포함하는 단일 문단 생성
         // text는 비워둠 (serialize_para_text가 controls에서 확장 제어문자를 생성)
         // control_mask: 1 << ctrl_char_code (Table/Shape=0x000B→bit11=0x800 등)
-        let ctrl_char_code = match control {
+        let ctrl_char_code = match &control {
             Control::Table(_) | Control::Shape(_) | Control::Picture(_) => 0x000Bu16,
             Control::SectionDef(_) | Control::ColumnDef(_) => 0x0002u16,
             Control::Footnote(_) | Control::Endnote(_) => 0x0011u16,
@@ -783,7 +957,7 @@ impl DocumentCore {
         };
         // 컨트롤 치수에 맞는 line_segs 생성 (insert_picture_native 패턴)
         let ctrl_line_seg = {
-            let ctrl_height = match control {
+            let ctrl_height = match &control {
                 Control::Picture(pic) => pic.common.height as i32,
                 Control::Shape(shape) => shape.common().height as i32,
                 _ => 0,
@@ -810,7 +984,7 @@ impl DocumentCore {
             }
         };
 
-        let clip_para = Paragraph {
+        Paragraph {
             text: String::new(),
             char_count: 9, // 확장 제어문자(8 code units) + 문단끝(1)
             control_mask: 1u32 << ctrl_char_code,
@@ -830,31 +1004,26 @@ impl DocumentCore {
             line_segs: vec![ctrl_line_seg],
             para_shape_id: para.para_shape_id,
             style_id: para.style_id,
-            controls: vec![control.clone()],
+            controls: vec![control],
             ctrl_data_records: vec![para.ctrl_data_records.get(control_idx).cloned().flatten()],
             has_para_text: true,
             ..Default::default()
-        };
+        }
+    }
 
-        let plain_text = match control {
-            Control::Table(_) => "[표]".to_string(),
-            Control::Picture(_) => "[그림]".to_string(),
-            Control::Shape(_) => "[도형]".to_string(),
-            _ => "[컨트롤]".to_string(),
-        };
-
+    fn set_control_clipboard(
+        &mut self,
+        clip_para: Paragraph,
+        plain_text: String,
+        copied_table_text_reflowed: bool,
+    ) {
         self.clipboard = Some(ClipboardData {
             paragraphs: vec![clip_para],
-            plain_text: plain_text.clone(),
+            plain_text,
             copied_table_text_reflowed,
         });
         // [Task #1161] 새 컨트롤 복사 → cascade 리셋(다음 첫 붙여넣기부터 누적 시작).
         self.paste_cascade_count = 0;
-
-        Ok(super::super::helpers::json_ok_with(&format!(
-            "\"text\":\"{}\"",
-            plain_text
-        )))
     }
 
     /// 내부 클립보드의 내용을 캐럿 위치에 붙여넣는다 (본문 문단).
@@ -864,7 +1033,7 @@ impl DocumentCore {
         para_idx: usize,
         char_offset: usize,
     ) -> Result<String, HwpError> {
-        self.paste_internal_at_caret_native(section_idx, para_idx, char_offset, false)
+        self.paste_internal_at_caret_native(section_idx, para_idx, char_offset, None)
     }
 
     /// 순수 서식 글 조각은 본문 논리 캐럿과 일반 입력의 필드 소속을 따른다.
@@ -888,8 +1057,45 @@ impl DocumentCore {
                 "붙일 캐럿 위치를 확인해 주세요".into(),
             ));
         }
-        let (text, after_control) = logical_to_text_offset(para, logical_offset);
-        self.paste_internal_at_caret_native(section_idx, para_idx, text, after_control)
+        let (text, _) = logical_to_text_offset(para, logical_offset);
+        self.paste_internal_at_caret_native(section_idx, para_idx, text, Some(logical_offset))
+    }
+
+    /// 내부 클립보드를 본문 논리 캐럿(`insertTextLogical` 과 같은 축)에 붙인다.
+    ///
+    /// `paste_internal_native` 는 컨트롤 없는 한 문단 조각만 글자 자리로 받고, 여러 문단·개체 조각은
+    /// 문단 나누기 자리(논리 축)로 받는다. 각주·글자처럼 취급한 개체 뒤에서는 두 축이 달라, 이 API는
+    /// 어느 조각이든 논리 캐럿으로 받는다. 반환 `charOffset` 은 `paste_internal_native` 와 같은 글자 자리다.
+    pub fn paste_internal_logical_native(
+        &mut self,
+        section_idx: usize,
+        para_idx: usize,
+        logical_offset: usize,
+    ) -> Result<String, HwpError> {
+        let para = self
+            .document
+            .sections
+            .get(section_idx)
+            .and_then(|section| section.paragraphs.get(para_idx))
+            .ok_or_else(|| HwpError::RenderError("붙일 본문 위치를 확인해 주세요".into()))?;
+        if logical_offset > logical_paragraph_length(para) {
+            return Err(HwpError::RenderError(
+                "붙일 캐럿 위치를 확인해 주세요".into(),
+            ));
+        }
+        let text_fragment = self.clipboard.as_ref().is_some_and(|clipboard| {
+            matches!(clipboard.paragraphs.as_slice(), [only] if only.controls.is_empty())
+        });
+        if text_fragment {
+            let (text, _) = logical_to_text_offset(para, logical_offset);
+            return self.paste_internal_at_caret_native(
+                section_idx,
+                para_idx,
+                text,
+                Some(logical_offset),
+            );
+        }
+        self.paste_internal_at_caret_native(section_idx, para_idx, logical_offset, None)
     }
 
     fn paste_internal_at_caret_native(
@@ -897,7 +1103,7 @@ impl DocumentCore {
         section_idx: usize,
         para_idx: usize,
         char_offset: usize,
-        after_control: bool,
+        logical: Option<usize>,
     ) -> Result<String, HwpError> {
         let mut clip_paras = match &self.clipboard {
             Some(c) if !c.paragraphs.is_empty() => c.paragraphs.clone(),
@@ -932,13 +1138,16 @@ impl DocumentCore {
             let new_chars = clip_text.chars().count();
 
             // 텍스트 삽입
+            let target = &self.document.sections[section_idx].paragraphs[para_idx];
+            let caret_base = super::text_editing::insertion_caret_base(target, char_offset);
+            let inserted_at = char_offset.min(target.text.chars().count());
             super::text_editing::insert_body_text_with_field_affinity(
                 &mut self.document.sections[section_idx].paragraphs[para_idx],
                 self.active_field.as_ref(),
                 section_idx,
                 para_idx,
                 char_offset,
-                after_control,
+                logical,
                 &clip_paras[0],
             );
 
@@ -946,7 +1155,7 @@ impl DocumentCore {
             self.apply_clipboard_char_shapes(
                 section_idx,
                 para_idx,
-                char_offset,
+                inserted_at,
                 &clip_char_shapes,
                 &clip_char_offsets,
                 new_chars,
@@ -973,7 +1182,7 @@ impl DocumentCore {
             self.recompose_paragraph(section_idx, para_idx);
             self.paginate_if_needed();
 
-            let new_offset = char_offset + new_chars;
+            let new_offset = caret_base + new_chars;
             self.event_log.push(DocumentEvent::ContentPasted {
                 section: section_idx,
                 para: para_idx,
@@ -1042,10 +1251,10 @@ impl DocumentCore {
         )))
     }
 
-    fn paste_paragraphs_into_cell_paragraphs(
+    pub(super) fn paste_paragraphs_into_cell_paragraphs(
         cell_paras: &mut Vec<Paragraph>,
         cell_para_idx: usize,
-        char_offset: usize,
+        caret: CellCaret,
         clip_paras: &[Paragraph],
     ) -> Result<(usize, usize), HwpError> {
         if cell_para_idx >= cell_paras.len() {
@@ -1059,24 +1268,43 @@ impl DocumentCore {
         if clip_count == 1 && clip_paras[0].controls.is_empty() {
             let clip_text = clip_paras[0].text.clone();
             let new_chars = clip_text.chars().count();
-
-            cell_paras[cell_para_idx].insert_text_from_paragraph(char_offset, &clip_paras[0]);
+            let old_len = cell_paras[cell_para_idx].text.chars().count();
+            let end = super::super::helpers::navigable_text_len(&cell_paras[cell_para_idx]);
+            let char_offset = match caret {
+                CellCaret::Text(offset) => {
+                    cell_paras[cell_para_idx].insert_text_from_paragraph(offset, &clip_paras[0]);
+                    offset
+                }
+                CellCaret::Logical(logical) => {
+                    // 개체 바로 뒤 논리 자리면 그 개체 뒤에 넣는다.
+                    let (offset, _) = caret_text_offset(&cell_paras[cell_para_idx], logical)?;
+                    super::text_editing::insert_body_text_with_field_affinity(
+                        &mut cell_paras[cell_para_idx],
+                        None,
+                        0,
+                        0,
+                        offset,
+                        Some(logical),
+                        &clip_paras[0],
+                    );
+                    offset
+                }
+            };
 
             let clip_char_shapes = clip_paras[0].char_shapes.clone();
             let clip_char_offsets = clip_paras[0].char_offsets.clone();
             Self::apply_clipboard_char_shapes_to_para(
                 &mut cell_paras[cell_para_idx],
-                char_offset,
+                char_offset.min(old_len),
                 &clip_char_shapes,
                 &clip_char_offsets,
                 new_chars,
             );
 
-            return Ok((cell_para_idx, char_offset + new_chars));
+            return Ok((cell_para_idx, char_offset.min(end) + new_chars));
         }
 
-        let split_offset =
-            text_to_split_logical_offset(&cell_paras[cell_para_idx], char_offset, false);
+        let split_offset = caret.split_offset(&cell_paras[cell_para_idx])?;
         let right_half = cell_paras[cell_para_idx].split_at(split_offset);
         cell_paras[cell_para_idx].merge_from(&clip_paras[0]);
 
@@ -1144,7 +1372,7 @@ impl DocumentCore {
             Self::paste_paragraphs_into_cell_paragraphs(
                 cell_paras,
                 cell_para_idx,
-                char_offset,
+                CellCaret::Text(char_offset),
                 &clip_paras,
             )?
         };
@@ -1175,6 +1403,38 @@ impl DocumentCore {
         path: &[(usize, usize, usize)],
         char_offset: usize,
     ) -> Result<String, HwpError> {
+        self.paste_internal_in_cell_by_path_at(
+            section_idx,
+            parent_para_idx,
+            path,
+            CellCaret::Text(char_offset),
+        )
+    }
+
+    /// 내부 클립보드를 cellPath가 가리키는 셀 문단의 논리 캐럿(`copySelectionInCellByPathLogical`과
+    /// 같은 축)에 붙인다. 수식 같은 글자처럼 취급한 개체 바로 뒤 자리면 그 뒤에 붙인다.
+    pub fn paste_internal_in_cell_by_path_logical_native(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        logical_offset: usize,
+    ) -> Result<String, HwpError> {
+        self.paste_internal_in_cell_by_path_at(
+            section_idx,
+            parent_para_idx,
+            path,
+            CellCaret::Logical(logical_offset),
+        )
+    }
+
+    fn paste_internal_in_cell_by_path_at(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        caret: CellCaret,
+    ) -> Result<String, HwpError> {
         let mut clip_paras = match &self.clipboard {
             Some(c) if !c.paragraphs.is_empty() => c.paragraphs.clone(),
             _ => return Ok("{\"ok\":false,\"error\":\"clipboard empty\"}".to_string()),
@@ -1192,7 +1452,7 @@ impl DocumentCore {
             Self::paste_paragraphs_into_cell_paragraphs(
                 cell_paras,
                 cell_para_idx,
-                char_offset,
+                caret,
                 &clip_paras,
             )?
         };
@@ -1365,7 +1625,9 @@ impl DocumentCore {
 
         // 커서 위치 문단의 속성 상속 (빈 문단 생성용) — 커서 offset 의 글자모양 기준.
         let current_para = &self.document.sections[section_idx].paragraphs[para_idx];
-        let default_char_shape_id: u32 = current_para.char_shape_id_at(char_offset).unwrap_or(0);
+        // 아래 문단 나누기는 논리 캐럿을 받는다. 글자 모양은 그 캐럿의 글자 자리에서 읽는다.
+        let shape_offset = logical_to_text_offset(current_para, char_offset).0;
+        let default_char_shape_id: u32 = current_para.char_shape_id_at(shape_offset).unwrap_or(0);
         let default_para_shape_id: u16 = current_para.para_shape_id;
 
         // 편집 영역 폭
