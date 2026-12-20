@@ -26,7 +26,7 @@ pub(super) struct PictureBandGeometry {
     vert_rel_to: u8,
     horz_align: u8,
     vert_align: u8,
-    treat_as_char: bool,
+    pub(super) treat_as_char: bool,
     text_wrap: u8,
     margin: (i16, i16, i16, i16),
 }
@@ -164,33 +164,35 @@ impl DocumentCore {
         let pic = self.resolve_picture_control_ref(section_idx, parent_para_idx, control_idx)?;
         Self::format_picture_properties_json(pic)
     }
-    fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i32, i32) {
-        let width = if pic.shape_attr.original_width > 0 {
-            pic.shape_attr.original_width
-        } else {
-            pic.shape_attr.current_width
-        };
-        let height = if pic.shape_attr.original_height > 0 {
-            pic.shape_attr.original_height
-        } else {
-            pic.shape_attr.current_height
-        };
-        (
-            i32::try_from(width).unwrap_or(i32::MAX),
-            i32::try_from(height).unwrap_or(i32::MAX),
-        )
+    fn picture_crop_extent_hu(pic: &crate::model::image::Picture) -> (i64, i64) {
+        let (width, height) = pic.crop_reference_size().unwrap_or_else(|| {
+            // 원본 이미지 범위가 없는 구형 그림은 기존 개체 크기 기준을 유지한다.
+            let attr = &pic.shape_attr;
+            let width = if attr.original_width > 0 {
+                attr.original_width
+            } else {
+                attr.current_width
+            };
+            let height = if attr.original_height > 0 {
+                attr.original_height
+            } else {
+                attr.current_height
+            };
+            (width, height)
+        });
+        (i64::from(width), i64::from(height))
     }
     fn picture_crop_ui_amounts(pic: &crate::model::image::Picture) -> (i32, i32, i32, i32) {
         let (extent_w, extent_h) = Self::picture_crop_extent_hu(pic);
         let left = pic.crop.left.max(0);
         let top = pic.crop.top.max(0);
         let right = if extent_w > 0 && pic.crop.right > left {
-            (extent_w - pic.crop.right).max(0)
+            i32::try_from((extent_w - i64::from(pic.crop.right)).max(0)).unwrap_or(i32::MAX)
         } else {
             0
         };
         let bottom = if extent_h > 0 && pic.crop.bottom > top {
-            (extent_h - pic.crop.bottom).max(0)
+            i32::try_from((extent_h - i64::from(pic.crop.bottom)).max(0)).unwrap_or(i32::MAX)
         } else {
             0
         };
@@ -207,12 +209,16 @@ impl DocumentCore {
         pic.crop.left = left.max(0);
         pic.crop.top = top.max(0);
         if extent_w > 0 {
-            pic.crop.right = (extent_w - right.max(0)).max(pic.crop.left);
+            pic.crop.right =
+                i32::try_from((extent_w - i64::from(right.max(0))).max(i64::from(pic.crop.left)))
+                    .unwrap_or(i32::MAX);
         } else {
             pic.crop.right = right.max(0);
         }
         if extent_h > 0 {
-            pic.crop.bottom = (extent_h - bottom.max(0)).max(pic.crop.top);
+            pic.crop.bottom =
+                i32::try_from((extent_h - i64::from(bottom.max(0))).max(i64::from(pic.crop.top)))
+                    .unwrap_or(i32::MAX);
         } else {
             pic.crop.bottom = bottom.max(0);
         }
@@ -445,7 +451,7 @@ impl DocumentCore {
                 "\"vertOffset\":{},\"horzOffset\":{},",
                 "\"textWrap\":\"{}\",\"restrictInPage\":{},\"allowOverlap\":{},\"sizeProtect\":{},",
                 "\"brightness\":{},\"contrast\":{},\"effect\":\"{}\",\"transparency\":{},",
-                "\"description\":\"{}\",",
+                "\"description\":\"{}\",\"locked\":{},",
                 // 회전/대칭
                 "\"rotationAngle\":{},\"horzFlip\":{},\"vertFlip\":{},",
                 // 원본 크기
@@ -472,6 +478,7 @@ impl DocumentCore {
             effect,
             pic.image_attr.clamped_transparency(),
             desc_escaped,
+            pic.is_locked(),
             // 회전/대칭
             sa.rotation_angle, sa.horz_flip, sa.vert_flip,
             // 원본 크기
@@ -526,8 +533,17 @@ impl DocumentCore {
         let band_geometry_before = self
             .resolve_picture_control_ref(section_idx, parent_para_idx, control_idx)
             .ok()
-            .map(|pic| picture_band_geometry(&pic.common));
+            .map(|pic| {
+                (
+                    picture_band_geometry(&pic.common),
+                    pic.common
+                        .treat_as_char
+                        .then(|| crate::renderer::composer::inline_picture_occupied_size_hu(pic)),
+                )
+            });
 
+        let caption_styles = self.resolve_render_styles();
+        let (dpi, hwp3_layout) = (self.dpi, self.document.layout_profile().hwp3_layout());
         let (
             caption_created,
             caption_removed,
@@ -539,7 +555,15 @@ impl DocumentCore {
             // [Task #1151 v2] tac false→true migration 검출용 snapshot.
             let was_tac = pic.common.treat_as_char;
             let had_caption = pic.caption.is_some();
+            let caption_width_before = picture_caption_text_width(pic);
             let caption_created = Self::apply_picture_props_inner(pic, props_json);
+            reflow_picture_caption_if_width_changed(
+                pic,
+                caption_width_before,
+                &caption_styles,
+                dpi,
+                hwp3_layout,
+            );
             let now_tac = pic.common.treat_as_char;
             // tac 토글이 enum 에만 반영되고 packed attr 이 낡으면 직렬화가 옛 앵커를
             // 되살린다 — 여기서 즉시 동기화 (migrate 경로는 rel_to 갱신 후 재동기화).
@@ -633,7 +657,14 @@ impl DocumentCore {
         let band_geometry_after = self
             .resolve_picture_control_ref(section_idx, parent_para_idx, control_idx)
             .ok()
-            .map(|pic| picture_band_geometry(&pic.common));
+            .map(|pic| {
+                (
+                    picture_band_geometry(&pic.common),
+                    pic.common
+                        .treat_as_char
+                        .then(|| crate::renderer::composer::inline_picture_occupied_size_hu(pic)),
+                )
+            });
         if band_geometry_before != band_geometry_after {
             // 재투영 실패는 이 편집의 실패가 아니다 — 밴드를 만들 수 없는 형상이면
             // 종전대로 recompose 에 맡긴다.
@@ -693,8 +724,7 @@ impl DocumentCore {
     /// [Task #825] 머리말/꼬리말 안 그림 속성 변경.
     /// path: section[si].paragraphs[outer_para].controls[outer_ctrl] = Header/Footer
     ///       → .paragraphs[inner_para].controls[inner_ctrl] = Picture
-    /// 캡션 신규 생성은 본 함수에서 미지원 (현 dialog UI 가 머리말 picture 캡션
-    /// 변경을 노출하지 않음). caption_created 검출 시 NotSupported 에러.
+    /// 캡션을 새로 달면 본문 setter처럼 자동 번호를 다시 매긴다.
     pub fn set_header_footer_picture_properties_native(
         &mut self,
         section_idx: usize,
@@ -705,6 +735,7 @@ impl DocumentCore {
         props_json: &str,
     ) -> Result<String, HwpError> {
         let styles = self.resolve_render_styles();
+        let hwp3_layout = self.document.layout_profile().hwp3_layout();
         let width = self.picture_host_width(section_idx, None)?;
         let caption_created;
         {
@@ -757,8 +788,22 @@ impl DocumentCore {
             // 한다. 머리말/꼬리말 경로는 이 마이그레이션이 누락되어 있었음 — tac on 시
             // 그림 높이가 줄 높이에 반영되지 않아 렌더 시 그림이 겹치거나 잘림.
             let was_tac = pic.common.treat_as_char;
+            let old_inline_size =
+                was_tac.then(|| crate::renderer::composer::inline_picture_occupied_size_hu(pic));
+            let caption_width_before = picture_caption_text_width(pic);
             caption_created = Self::apply_picture_props_inner(pic, props_json);
+            reflow_picture_caption_if_width_changed(
+                pic,
+                caption_width_before,
+                &styles,
+                self.dpi,
+                hwp3_layout,
+            );
             let now_tac = pic.common.treat_as_char;
+            let changed_inline_size = now_tac
+                && old_inline_size.is_some_and(|old| {
+                    old != crate::renderer::composer::inline_picture_occupied_size_hu(pic)
+                });
             // 본문 setter 와 같은 이유로 여기서도 packed attr 을 동기화한다 —
             // 머리말/꼬리말 경로도 같은 tac 토글 마이그레이션을 수행한다 (Issue #3781).
             crate::serializer::control::sync_anchor_bits(&mut pic.common);
@@ -783,17 +828,21 @@ impl DocumentCore {
                         inner_para, frame, &styles, self.dpi,
                     );
                 }
+            } else if changed_inline_size {
+                super::picture_inline_migration::reflow_text_host(
+                    inner_para, frame, &styles, self.dpi,
+                );
             }
         }
+        // 한컴 12.30처럼 머리말·꼬리말 그림에도 캡션을 새로 단다. 본문 setter처럼 자동 번호를 다시 매긴다.
         if caption_created {
-            return Err(HwpError::RenderError(
-                "머리말/꼬리말 그림에 캡션 신규 생성은 본 버전에서 지원하지 않습니다".to_string(),
-            ));
+            crate::parser::assign_auto_numbers(&mut self.document);
         }
         let section = &mut self.document.sections[section_idx];
         section.raw_stream = None;
         self.recompose_section(section_idx);
         self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
         self.event_log.push(DocumentEvent::PictureResized {
             section: section_idx,
             para: outer_para_idx,
@@ -951,7 +1000,9 @@ impl DocumentCore {
         pic: &mut crate::model::image::Picture,
         props_json: &str,
     ) -> bool {
-        use crate::document_core::helpers::{json_bool, json_i16, json_i32, json_str, json_u32};
+        use crate::document_core::helpers::{
+            json_bool, json_i16, json_i32, json_i8, json_str, json_u32,
+        };
 
         let transform_before = Self::picture_transform_fingerprint(pic);
         let mut rotation_changed = false;
@@ -1010,6 +1061,9 @@ impl DocumentCore {
                 "Left" => crate::model::shape::HorzAlign::Left,
                 "Center" => crate::model::shape::HorzAlign::Center,
                 "Right" => crate::model::shape::HorzAlign::Right,
+                // 한/글 가로 정렬 안쪽·바깥쪽(맞쪽이 아니면 왼쪽·오른쪽과 같다)
+                "Inside" => crate::model::shape::HorzAlign::Inside,
+                "Outside" => crate::model::shape::HorzAlign::Outside,
                 _ => pic.common.horz_align,
             };
         }
@@ -1066,11 +1120,11 @@ impl DocumentCore {
         Self::sync_common_obj_attr_known_bits(&mut pic.common);
 
         // 이미지 속성
-        if let Some(v) = json_i32(props_json, "brightness") {
-            pic.image_attr.brightness = v as i8;
+        if let Some(v) = json_i8(props_json, "brightness") {
+            pic.image_attr.brightness = v;
         }
-        if let Some(v) = json_i32(props_json, "contrast") {
-            pic.image_attr.contrast = v as i8;
+        if let Some(v) = json_i8(props_json, "contrast") {
+            pic.image_attr.contrast = v;
         }
         if let Some(v) = json_i32(props_json, "transparency") {
             pic.image_attr.transparency = v.clamp(0, 100) as u8;
@@ -1217,6 +1271,9 @@ impl DocumentCore {
                     );
                     // 캡션 텍스트 최대 폭 = 개체 폭
                     cap.max_width = pic.common.width;
+                    // 크기·간격을 주지 않으면 표 캡션처럼 30mm·3mm로 만든다.
+                    cap.width = 8504;
+                    cap.spacing = 850;
                     pic.caption = Some(cap);
                     caption_created = true;
                     // attr bit 29: 캡션 존재 플래그 (한컴 호환성)
@@ -1560,12 +1617,7 @@ impl DocumentCore {
             };
             pic.image_attr.bin_data_id = position_id;
             pic.image_attr.external_path = None;
-            pic.crop = crate::model::image::CropInfo {
-                left: 0,
-                top: 0,
-                right: (natural_width_px * 75) as i32,
-                bottom: (natural_height_px * 75) as i32,
-            };
+            pic.set_replacement_size(natural_width_px * 75, natural_height_px * 75);
         }
 
         let section = &mut self.document.sections[section_idx];
@@ -1849,7 +1901,7 @@ impl DocumentCore {
                         .controls
                         .insert(new_ctrl_idx, Control::Picture(Box::new(pic)));
                     target_para.ctrl_data_records.insert(new_ctrl_idx, None);
-                    target_para.shift_for_inline_control_insert(new_ctrl_idx, char_offset);
+                    Self::leave_coordinate_trace(target_para, new_ctrl_idx, char_offset);
                     target_para.control_mask |= 0x00000800;
                     let logical_positions =
                         crate::document_core::helpers::find_logical_control_positions(target_para);
@@ -2026,6 +2078,34 @@ impl DocumentCore {
             "\"paraIdx\":{},\"controlIdx\":{},\"logicalOffset\":{}",
             para_idx, new_ctrl_idx, logical_after
         )))
+    }
+}
+
+/// 그림 캡션 글 폭. 캡션이 없으면 None이다.
+pub(crate) fn picture_caption_text_width(pic: &crate::model::image::Picture) -> Option<u32> {
+    pic.caption
+        .as_ref()
+        .map(|caption| caption.text_width(pic.common.width, &pic.common.margin))
+}
+
+/// 속성 변경으로 캡션 글 폭이 바뀌었으면(새 캡션 포함) 캡션 글을 새 폭으로 다시 줄 나눈다.
+pub(crate) fn reflow_picture_caption_if_width_changed(
+    pic: &mut crate::model::image::Picture,
+    before: Option<u32>,
+    styles: &crate::renderer::style_resolver::ResolvedStyleSet,
+    dpi: f64,
+    is_hwp3_variant: bool,
+) {
+    let after = picture_caption_text_width(pic);
+    if let (Some(width), Some(caption)) = (after.filter(|_| after != before), pic.caption.as_mut())
+    {
+        super::super::text_editing::reflow_caption_to_width(
+            caption,
+            width,
+            styles,
+            dpi,
+            is_hwp3_variant,
+        );
     }
 }
 
@@ -3088,7 +3168,7 @@ mod issue_1151_v2_tac_toggle_tests {
         core.set_picture_properties_native(0, table_para_idx, pic2_ctrl, r#"{"treatAsChar":true}"#)
             .expect("toggle pic2");
 
-        let tree = core.build_page_tree_cached(0).expect("build");
+        let tree = core.shared_page_tree_cached(0).expect("build");
         let mut images = vec![];
         collect_image_bboxes(&tree.root, &mut images);
         let pic_h_px = pic_h as f64 * 96.0 / 7200.0;
@@ -3185,7 +3265,7 @@ mod issue_1151_v2_tac_toggle_tests {
             .expect("toggle pic2");
 
         // render tree 의 image bbox 검증
-        let tree = core.build_page_tree_cached(0).expect("build page 0");
+        let tree = core.shared_page_tree_cached(0).expect("build page 0");
         let mut images = vec![];
         collect_image_bboxes(&tree.root, &mut images);
         assert_eq!(images.len(), 2, "두 picture 모두 render 되어야 함");
@@ -3374,10 +3454,10 @@ mod issue_1151_v2_tac_toggle_tests {
             .len()
             - 1;
 
-        // toggle 전: build_page_tree_cached 호출 → cache 채움.
+        // toggle 전: shared_page_tree_cached 호출 → cache 채움.
         let tree_before = core
-            .build_page_tree_cached(0)
-            .expect("build_page_tree_cached pre-toggle");
+            .shared_page_tree_cached(0)
+            .expect("shared_page_tree_cached pre-toggle");
         let mut image_before: Vec<(f64, f64, f64, f64)> = vec![];
         collect_image_bboxes(&tree_before.root, &mut image_before);
         assert_eq!(image_before.len(), 1, "toggle 전 ImageNode 1 개 필요");
@@ -3392,11 +3472,11 @@ mod issue_1151_v2_tac_toggle_tests {
         )
         .expect("toggle");
 
-        // toggle 후: build_page_tree_cached 다시 호출. fix 적용 시 invalidate_page_tree_cache
+        // toggle 후: shared_page_tree_cached 다시 호출. fix 적용 시 invalidate_page_tree_cache
         // 가 작동하여 새 tree 반환 (picture 위치 = 표 아래). fix 미적용 시 stale cache 반환.
         let tree_after = core
-            .build_page_tree_cached(0)
-            .expect("build_page_tree_cached post-toggle");
+            .shared_page_tree_cached(0)
+            .expect("shared_page_tree_cached post-toggle");
         let mut image_after: Vec<(f64, f64, f64, f64)> = vec![];
         collect_image_bboxes(&tree_after.root, &mut image_after);
         let mut table_after: Vec<(f64, f64, f64, f64)> = vec![];
@@ -3457,7 +3537,7 @@ mod issue_1151_v2_tac_toggle_tests {
         let doc = crate::parser::parse_hwp(&bytes).expect("parse scenario-a-after.hwp");
         let mut core = DocumentCore::new_empty();
         core.set_document(doc);
-        let tree = core.build_page_tree_cached(0).expect("build page 0");
+        let tree = core.shared_page_tree_cached(0).expect("build page 0");
         let mut images = vec![];
         let mut tables = vec![];
         collect_image(&tree.root, &mut images);
@@ -3567,7 +3647,7 @@ mod issue_1151_v2_tac_toggle_tests {
         .expect("toggle");
 
         // v6 fix 2: render tree 의 picture 가 표 box 아래에 배치되는지 확인.
-        let tree = core.build_page_tree_cached(0).expect("build page 0");
+        let tree = core.shared_page_tree_cached(0).expect("build page 0");
         let mut images = vec![];
         let mut tables = vec![];
         collect_image(&tree.root, &mut images);
@@ -4242,6 +4322,13 @@ mod bindata_storage_id_collision_tests {
             storage_id: 2,
             extension: Some("png".to_string()),
         });
+        // [#9878] 주입한 이미지를 불러온 원본 자원으로 기록한다. 불러오기 때처럼 기록하지
+        // 않으면 참조 없는 항목이라 HWP 저장의 #8941 정리가 뺀다.
+        core.loaded_unreferenced_bin_data =
+            crate::document_core::commands::bin_data_prune::unreferenced_bin_data_retention_keys(
+                &mut core.document,
+            )
+            .into();
         core
     }
 

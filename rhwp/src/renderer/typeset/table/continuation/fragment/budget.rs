@@ -11,6 +11,17 @@ use crate::renderer::typeset::{
 
 use super::super::TableContinuationCursor;
 use super::{FragmentBudget, FragmentInput, FragmentProfile};
+use crate::model::shape::{HorzAlign, HorzRelTo};
+use crate::renderer::float_placement::{
+    signed_hwpunit, ParagraphFloatFlow, ParagraphFloatPlacement,
+};
+
+/// 표 조각 끝에 한/글이 남기는 고정 여유(#2063, #10413).
+///
+/// rhwp 기하로 잰 실측 한계 (99, 102] HU 안의 값이다. 합성 표 578개를 한/글 2020 으로
+/// 인쇄해 대조했을 때 남은 높이가 99 HU 이하면 한/글이 그 행을 다음 쪽으로 넘겼고,
+/// 102 HU 이상이면 받았다. 첫 조각도 같은 한계다(남은 높이 93 HU 넘김, 103 HU 받음).
+const CELLBREAK_FRAGMENT_BOTTOM_RESERVE_HU: i32 = 100;
 
 impl TypesetEngine {
     pub(super) fn prepare_table_fragment_budget(
@@ -109,6 +120,7 @@ impl TypesetEngine {
                     )
                 })
                 .flatten();
+        let closes_blank_source_row = input.closes_blank_source_row();
         let repeat_fragment_outer_margin = !detached_child_fragment && (
             prepared.computed_host_tail.is_some() ||
             crate::renderer::float_placement::stored_empty_offset_rowbreak_fragment_repeats_outer_margin(
@@ -125,12 +137,60 @@ impl TypesetEngine {
         let empty_square_outer_top =
             crate::renderer::float_placement::square_float_outer_margin_top_hu(table)
                 .filter(|_| !crate::renderer::typeset::para_has_visible_text(para));
+        // 저장 HWPX의 독립 호스트 줄 아래에서 흐름을 따르는 어울림 표는
+        // 첫 조각과 이어받기 모두 단의 바깥 상자를 기준으로 연다.
+        let stored_square_fragment_margins =
+            crate::renderer::float_placement::square_float_outer_margin_top_hu(table)
+                .filter(|_| {
+                    st.profile.hwpx_stored_layout()
+                        && !st.profile.session_edited()
+                        && !detached_child_fragment
+                        && std::ptr::eq(row_geometry_table, table)
+                        && prepared.host_placement.is_none()
+                        && table.common.flow_with_text
+                        && !table.common.allow_overlap
+                        && table.common.horz_rel_to == HorzRelTo::Column
+                        && table.common.horz_align == HorzAlign::Left
+                        && table.caption.is_none()
+                        && total_rows_h > base_available
+                        && para_has_visible_text(para)
+                        && !para.stored_text_partition_is_dirty()
+                        && !para.cell_format_vpos_dirty
+                        && matches!(para.line_segs.as_slice(), [line]
+                            if !is_synthetic_line_seg(line) && line.line_height > 0
+                            && signed_hwpunit(table.common.vertical_offset) >= line.line_height)
+                })
+                .map(|top| {
+                    let left = f64::from(signed_hwpunit(table.common.horizontal_offset))
+                        + f64::from(table.outer_margin_left);
+                    (left * self.dpi / 7200.0, hwpunit_to_px(top, self.dpi))
+                });
+        // 공백 host 의 줄이 마지막 조각 뒤로 되감겨 저장됐으면 앞 간격은 그 줄의 몫이고, 첫
+        // 조각은 문단 윗변 + 바깥 위 여백에서 시작한다. 그리기와 같은 원점으로 예산을 잰다
+        // (03791 1쪽 pi=12: 흐름 731.05 + 7.55 + 첫 조각 상자 158.08 + 7.55 ≤ 본문 905.6).
+        let host_spacing_before = if !is_continuation
+            && prepared.host_placement.is_none()
+            && super::emit::stored_blank_host_successor_origin(
+                input.source.paragraphs_all,
+                para_idx,
+                table,
+                (st.profile.hwp5_stored_pagination_layout() || st.profile.hwpx_stored_layout())
+                    && !st.profile.session_edited(),
+                self.dpi,
+            )
+            .is_some()
+        {
+            host_spacing_before.min(hwpunit_to_px(i32::from(table.outer_margin_top), self.dpi))
+        } else {
+            host_spacing_before
+        };
         let (host_before_overhead, fragment_outer_bottom_overhead) =
             partial_rowbreak_fragment_spacing_px(
                 table,
                 host_spacing_before,
                 is_continuation,
                 strict_following_plain_text_fit || single_cell_page_fragment
+                    || closes_blank_source_row
                     || repeat_fragment_outer_margin || repeated_header_outer_frame,
                 prepared.computed_host_tail.is_some() || crate::renderer::float_placement::empty_host_cellbreak_fragment_repeats_outer_margin(
                     self.profile.get().hwp5_stored_pagination_layout() || self.profile.get().hwpx_stored_layout(),
@@ -164,7 +224,7 @@ impl TypesetEngine {
         let source_cut_opens_outer_top = is_continuation
             && st.current_height <= 0.5
             && std::ptr::eq(row_geometry_table, table)
-            && prepared
+            && (prepared
                 .layout_engine
                 .intra_paragraph_rowbreak_reopens_outer_top(
                     para,
@@ -172,7 +232,20 @@ impl TypesetEngine {
                     cursor_row,
                     start_cut,
                     input.source.styles,
-                );
+                )
+                || (cursor_row == 0
+                    && !input.start.start_cut_is_block
+                    && (prepared.layout_engine.declared_opening_frame_starts_at_cut(
+                        table,
+                        start_cut,
+                        input.source.styles,
+                    ) || prepared
+                        .layout_engine
+                        .stored_nested_wrapper_cut_reopens_outer_top(
+                            table,
+                            start_cut,
+                            input.source.styles,
+                        ))));
         let source_body_frame_opens_outer_top = st.current_height <= 0.5
             && (prepared
                 .layout_engine
@@ -205,6 +278,7 @@ impl TypesetEngine {
                 ));
         // 첫 조각은 이미 host_spacing.before에서 위여백을 받는다.
         // 이어받기는 paint가 여는 같은 프레임 여백을 한 번만 예약한다.
+        // 빈 어울림 호스트에 이미 예약한 위 여백도 일반 행 경계에서 다시 더하지 않는다.
         // 단일 셀/후속 본문 엄격 예산은 partial_rowbreak_fragment_spacing_px에서
         // 이미 예약하며, 종료 컷과 일반 프레임 술어가 동시에 참이어도 중복하지 않는다.
         let grid_fragment_opens_outer_top =
@@ -215,6 +289,7 @@ impl TypesetEngine {
                 start_cut,
             );
         let host_before_overhead = host_before_overhead
+            + stored_square_fragment_margins.map_or(0.0, |(_, top)| top)
             + if is_continuation {
                 empty_square_outer_top.map_or(0.0, |margin| hwpunit_to_px(margin, self.dpi))
             } else {
@@ -239,8 +314,10 @@ impl TypesetEngine {
                         && matches!(
                             table.layout_page_break(),
                             crate::model::table::TablePageBreak::RowBreak
+                                | crate::model::table::TablePageBreak::CellBreak
                         )
                         && start_cut.iter().all(|&unit| unit == 0)
+                        && empty_square_outer_top.is_none()
                         && host_before_overhead < 0.5))
                 && !strict_following_plain_text_fit
                 && !single_cell_page_fragment
@@ -307,7 +384,9 @@ impl TypesetEngine {
                 self.dpi,
             )
         };
-        let mut terminal_outer_bottom_overhead = if single_cell_page_fragment {
+        let mut terminal_outer_bottom_overhead = if closes_blank_source_row {
+            fragment_outer_bottom_overhead
+        } else if single_cell_page_fragment {
             partial_rowbreak_fragment_spacing_px(
                 table,
                 host_spacing_before,
@@ -342,6 +421,27 @@ impl TypesetEngine {
         };
         let fragment_outer_bottom_overhead =
             fragment_outer_bottom_overhead + single_cell_page_fragment_inset_px;
+        // [#2063] 한/글은 이어지는 쪽의 표 조각 끝에 바깥 아래 여백과 별개로
+        // 약 1pt 를 더 남긴다. 합성 표 578개(셀 간격 0~3pt, 바깥 아래 여백 0~1.41pt,
+        // 행 높이 16~17.5pt, 머리행 높이 가감)를 한/글 2020 으로 인쇄해, 이 쪽에서 받은
+        // 마지막 행 뒤 남는 높이를 rhwp 기하로 재면 한계가 (99, 102] HU 였다.
+        // 이 몫이 없으면 남은 높이가 1pt 미만인 행을 한 줄 더 받아 쪽 경계가 한/글과 어긋난다.
+        // 측정은 행 단위로 넘기는 표(CellBreak)만 했다. 셀 안 글줄로 잇는
+        // 표(RowBreak)에 넣으면 교육과정 지도 표 137쪽 행 177 이 글줄에서 갈려
+        // 415→416쪽이 된다(한/글 415쪽). 셀 간격이 있는 표는 합성 표에서는 같은 한계를
+        // 보였지만 편람 159쪽 40×2 표(셀 간격 198 HU)는 남은 높이가 8 HU 여도 한/글이
+        // 행을 받는다 — 행 높이는 한/글과 0.25% 안에서 같아 기하 차이가 아니고, 무엇이
+        // 다른지 아직 가리지 못했다. 그래서 셀 간격이 있는 표에는 넣지 않는다(넣으면 383→384쪽).
+        // [#10413] 첫 조각도 같다. 한/글 2020 은 첫 쪽에서 행을 받은 뒤 남는 높이가 93 HU 면
+        // 그 행을 넘기고 103 HU 면 받는다(`samples/issue10413/firstfrag_reserve_boundary.hwpx`).
+        let cellbreak_fragment_bottom_reserve = if table.layout_page_break()
+            == crate::model::table::TablePageBreak::CellBreak
+            && table.cell_spacing == 0
+        {
+            hwpunit_to_px(CELLBREAK_FRAGMENT_BOTTOM_RESERVE_HU, self.dpi)
+        } else {
+            0.0
+        };
         // [#6143] 오프셋이 쪽 경계에서 이미 소진된 첫 조각은 예산에서도 빼지
         // 않는다. 앵커 문단이 이 쪽에 아무것도 내지 않았고(항목 0 · host 선방출 0)
         // 표가 쪽 최상단에서 시작하면 오프셋의 기준점(문단 자리)이 이 쪽에 없다 —
@@ -360,6 +460,15 @@ impl TypesetEngine {
                 .unwrap_or(0.0)
                 <= 0.0
             && crate::renderer::float_placement::para_offset_consumed_by_page_break(
+                para,
+                table,
+                base_available,
+                self.dpi,
+            )
+            && !crate::renderer::float_placement::para_offset_anchor_starts_beyond_page(
+                para_idx
+                    .checked_sub(1)
+                    .and_then(|previous| input.source.paragraphs_all.get(previous)),
                 para,
                 table,
                 base_available,
@@ -418,10 +527,28 @@ impl TypesetEngine {
                 // (`stored_float_anchor_offset_px`) 예산도 같이 내려야 컷과 배치가
                 // 어긋나지 않는다 — 안 빼면 3067979 87쪽 첫 조각이 본문을 10.3px 넘는다.
                 // 호스트가 한 줄이거나 제어 문자가 첫 줄이면 0 이라 종전과 같다.
+                // 앵커 줄이 첫 줄이 아니면 그 줄 위끝은 문단 앞 간격 아래다. 이 예산의 원점은
+                // 문단 위끝이라 앞 간격을 함께 더한다(성북구 자원순환집행계획 138쪽 문단 1304:
+                // 넷째 줄 앵커, 앞 간격 5.33px 를 빠뜨려 [표 6-8] 이 한/글 2020 Print 보다 5px 위).
+                let anchor_line_offset = crate::renderer::layout::stored_float_anchor_offset_px(
+                    para, table, ctrl_idx, self.dpi,
+                );
+                let anchor_line_spacing_before = if anchor_line_offset > 0.0 {
+                    input
+                        .source
+                        .styles
+                        .para_styles
+                        .get(para.para_shape_id as usize)
+                        .map_or(0.0, |style| style.spacing_before.max(0.0))
+                } else {
+                    0.0
+                };
                 let raw = hwpunit_to_px(v_off_i32, self.dpi)
-                    + crate::renderer::layout::stored_float_anchor_offset_px(
-                        para, table, ctrl_idx, self.dpi,
-                    );
+                    + crate::renderer::float_placement::para_square_first_fragment_outer_top_px(
+                        para, table, self.dpi,
+                    )
+                    + anchor_line_offset
+                    + anchor_line_spacing_before;
                 // [#2015] host 텍스트가 pre-emit(pre_emit_visible_rowbreak_host_text)
                 // 되어 current_height 를 para_start → para_start+host_h 로 전진시킨 경우,
                 // vert_off(para_start 기준 표 오프셋)를 그대로 빼면 host_h 만큼 이중계상되어
@@ -465,10 +592,13 @@ impl TypesetEngine {
             && !table.common.treat_as_char
             && vert_offset_overhead > 0.0
             && !para_has_non_whitespace_text(para);
+        let is_stored_coanchored_square = !is_continuation
+            && crate::renderer::float_placement::stored_coanchored_square_suffix(para, table);
+        let uses_para_anchor = is_empty_host_column_float || is_stored_coanchored_square;
         // A preceding inline control advances flow but does not change the
         // paragraph-relative float anchor. Both capacity boundaries below must
         // consume this same origin, as partial paint's paragraph anchor does.
-        let fragment_flow_origin = if is_empty_host_column_float {
+        let fragment_flow_origin = if uses_para_anchor {
             super::super::super::first_fragment_flow_origin(
                 para,
                 table,
@@ -495,18 +625,24 @@ impl TypesetEngine {
                 - st.layout.pagination_tolerance_px
                 - host_before_overhead
                 - fragment_outer_bottom_overhead
+                - cellbreak_fragment_bottom_reserve
         } else if let Some(footnote_boundary) = first_fragment_actual_footnote_boundary {
             // 일반 RowBreak 표의 safety budget은 첫 fragment에서 보수적으로
             // 40px를 남긴다. 사전에 확인한 저장 표의 전체 수용 또는 빈 첫 물리
             // 조각만 기존 각주 직전까지의 실제 경계를 사용한다. 뒤 조각의
             // 그림·캡션과 각주 유닛은 이 예산에서 미리 소비하지 않는다.
+            let origin = if is_stored_coanchored_square {
+                fragment_flow_origin
+            } else {
+                st.current_height
+            };
             footnote_boundary
-                - st.current_height
+                - origin
                 - caption_extra
                 - host_before_overhead
                 - vert_offset_overhead
                 - fragment_outer_bottom_overhead
-        } else if is_empty_host_column_float {
+        } else if uses_para_anchor {
             // out-of-flow float 은 para_start + v_off 에 배치된다(#986/#1088/#157).
             // 같은 문단의 선행 in-flow inline(예: tac 캡션 표)이 current_height 를
             // para_start 위로 밀어도, float 은 para_start+v_off 부터 시작해 그 아래를
@@ -641,6 +777,7 @@ impl TypesetEngine {
             table,
             host_before_overhead,
             0.0,
+            deferred_anchor_consumed,
         );
         let captioned_object_frame = captioned_current_placement.is_some();
         let fragment_placement = closed_source_frame_placement
@@ -716,8 +853,29 @@ impl TypesetEngine {
                 // 아니다. 그 커서와 비교하면 기존 위 여백을 미소비로 오인하여 첫 조각을
                 // 내리고, 들어갈 저장 글줄도 다음 쪽으로 보낸다.
                 let margin = hwpunit_to_px(table.outer_margin_top as i32, self.dpi);
-                let opened_by_flow = (p.table_top - (p.anchor_y + host_before_overhead)).abs()
-                    <= 0.01
+                // 문단 기준 양수 오프셋도 계획이 이미 소비한 거리다. 그 거리를
+                // 여백 미소비로 오인하면 위 여백만큼 첫 조각을 다시 내린다.
+                // 앵커 자체가 오프셋을 소유한 기존 형태도 그대로 인정한다.
+                let host_origin = p.anchor_y + host_before_overhead;
+                // [#9479] host 글을 먼저 배치했으면 `vert_offset_overhead` 는 그 높이만큼
+                // 줄어 있다(#2015). 계획의 앵커는 host 글 앞이므로 계획이 소비한 거리는 줄기
+                // 전 오프셋이다. 줄어든 값과만 견주면 이미 연 위 여백을 한 번 더 연다 —
+                // 교육부 선발 계획 발췌본 1쪽: 계획 위끝 = 앵커 + 오프셋 3115HU + 바깥 위
+                // 140HU 인데 280HU 로 내려가 한/글 Print 보다 2.2px 아래였다.
+                let pre_emitted_host_height = st
+                    .pre_emitted_host_heights
+                    .get(&para_idx)
+                    .copied()
+                    .unwrap_or(0.0);
+                let opened_by_flow = ((p.table_top - host_origin).abs() <= 0.01
+                    || (p.table_top - host_origin - vert_offset_overhead).abs() <= 0.01
+                    || (pre_emitted_host_height > 0.0
+                        && (p.table_top
+                            - host_origin
+                            - vert_offset_overhead
+                            - pre_emitted_host_height)
+                            .abs()
+                            <= 0.01))
                     && host_before_overhead + 0.01 >= margin;
                 if !opened_by_flow {
                     p.table_top += margin;
@@ -840,7 +998,7 @@ impl TypesetEngine {
                 && table.common.height <= i32::MAX as u32
                 && !table.common.treat_as_char
                 && crate::renderer::typeset::is_para_topbottom_float(&table.common)
-                && table.common.vertical_offset == 0
+                && (table.common.vertical_offset as i32) >= 0
                 && table.caption.is_none()
                 && !self.render_normalization.table_text_reflowed(table)
                 && (crate::renderer::typeset::rowbreak_table_has_internal_saved_vpos_reset(table)
@@ -851,7 +1009,31 @@ impl TypesetEngine {
                     let next = input.source.paragraphs_all.get(para_idx + 1)?;
                     let last = previous.line_segs.last()?;
                     let line = &para.line_segs[0];
-                    if !previous.controls.is_empty()
+                    // [#8480] 연속으로 자리 차지하는 표의 빈 앵커도 문단 뒤 간격까지
+                    // 포함하여 다음 저장 줄을 열 수 있다. 앞 표가 끝나고 내부 칸이
+                    // 다시 시작하는 첫 조각만 이 축에서 쪽 나눔과 배치를 함께 계산한다.
+                    if let [crate::model::control::Control::Table(prev)] = previous.controls.as_slice() {
+                        let after = input.source.styles.para_styles
+                            .get(previous.para_shape_id as usize)?.spacing_after;
+                        let step = i64::from(last.line_height) + i64::from(last.line_spacing)
+                            + ((after + spacing_before) * 7200.0 / self.dpi).round() as i64;
+                        let origin = hwpunit_to_px(
+                            line.vertical_pos.saturating_sub(st.vpos_page_base.unwrap_or(0)), self.dpi,
+                        ) - spacing_before;
+                        return (previous.text.is_empty()
+                            && previous.line_segs.len() == 1
+                            && !previous.stored_text_partition_is_dirty()
+                            && !previous.cell_format_vpos_dirty
+                            && !is_synthetic_line_seg(last)
+                            && crate::renderer::typeset::is_para_topbottom_float(&prev.common)
+                            && i64::from(last.vertical_pos) + step == i64::from(line.vertical_pos)
+                            && origin >= st.current_height
+                            && origin + host_before_overhead + vert_offset_overhead
+                                + hwpunit_to_px(table.common.height as i32, self.dpi)
+                                <= st.available_height())
+                        .then_some(origin);
+                    }
+                    if table.common.vertical_offset != 0 || !previous.controls.is_empty()
                         || !para_has_visible_text(previous)
                         || previous.stored_text_partition_is_dirty()
                         || previous.cell_format_vpos_dirty
@@ -892,7 +1074,7 @@ impl TypesetEngine {
                 })
                 .flatten();
             if let Some(origin) = source_chain_origin {
-                let top = origin + host_before_overhead;
+                let top = origin + host_before_overhead + vert_offset_overhead;
                 return Some(crate::renderer::float_placement::ParagraphFloatPlacement {
                     flow: crate::renderer::float_placement::ParagraphFloatFlow::NextLine,
                     anchor_y: origin,
@@ -1125,7 +1307,8 @@ impl TypesetEngine {
         // paint가 문단 오프셋을 다시 적용해 같은 조각이 예약 영역 밖에 놓인다.
         // 유효한 저장/캡션 원점은 그대로 우선하며, 없는 경우에만 예산이 쓰는
         // 현재 프레임의 원점을 확정 배치와 공유한다.
-        if fragment_placement.is_none() && anchor_offset_already_spent {
+        if fragment_placement.is_none() && (anchor_offset_already_spent || closes_blank_source_row)
+        {
             let top = st.current_height + host_before_overhead;
             fragment_placement = Some(crate::renderer::float_placement::ParagraphFloatPlacement {
                 flow: crate::renderer::float_placement::ParagraphFloatFlow::NextLine,
@@ -1133,6 +1316,18 @@ impl TypesetEngine {
                 stored_host_origin: None,
                 stored_successor_line_origin: None,
                 table_left: None,
+                table_top: top,
+                occupied_bottom: top,
+            });
+        }
+        if let Some((left, _)) = stored_square_fragment_margins {
+            let top = st.current_height + host_before_overhead + vert_offset_overhead;
+            fragment_placement.get_or_insert(ParagraphFloatPlacement {
+                flow: ParagraphFloatFlow::Exclusion,
+                anchor_y: st.current_height,
+                stored_host_origin: None,
+                stored_successor_line_origin: None,
+                table_left: Some(left),
                 table_top: top,
                 occupied_bottom: top,
             });
@@ -1164,8 +1359,9 @@ impl TypesetEngine {
                     first_fragment_painted_row_footer_guard
                 } else {
                     0.0
-                })
-            .max(0.0)
+                }
+                - cellbreak_fragment_bottom_reserve)
+                .max(0.0)
         });
 
         // 실제 배치 원점이 위의 기본 예산을 대체한 뒤에도 원본 물리 프레임의
@@ -1222,8 +1418,20 @@ impl TypesetEngine {
                 table.layout_page_break(),
                 crate::model::table::TablePageBreak::RowBreak
             )
-            && row_count > 1
-            && table_footnotes.is_empty()
+            && (row_count > 1
+                || input
+                    .source
+                    .paragraphs_all
+                    .get(para_idx + 1)
+                    .is_some_and(|next| {
+                        crate::renderer::stored_float_anchor::stored_single_row_first_frame(
+                            para, next, table,
+                        )
+                    }))
+            // 칸 안 각주는 이 저장 첫 조각 상자를 무효로 만들지 않는다. 한/글은 각주 영역을
+            // 예약한 본문에서 표를 나눈 뒤 그 조각 높이를 저장하므로, 각주가 있어도 저장 상자가
+            // 첫 조각의 물리 경계다(한/글 2020 Print 1312000-201400067 119쪽: 저장 13066HU 상자가
+            // 7행 병합 칸의 7줄까지 담고, 각주 169번은 같은 쪽 각주 영역에 놓인다).
             && table.common.height > 0
             && table.common.height <= i32::MAX as u32
             && std::ptr::eq(row_geometry_table, table)
@@ -1258,6 +1466,21 @@ impl TypesetEngine {
                         placement.table_top + frame_height
                             <= source_first_fragment_flow_bottom + 0.5
                     });
+                    // 저장 첫 조각 상자는 표가 저장 자리(앵커 + 세로 오프셋)에 놓일 때의 분할이다.
+                    // 앞 표에 밀려 오프셋을 잃고 다른 자리에서 시작한 표는 그 상자를 쓰지 않는다
+                    // (07362 261쪽: 오프셋 30368HU 표가 새 쪽 맨 위에서 시작, 한/글 2020 Print 는
+                    // 쪽을 채워 나눈다).
+                    let vertical_offset_px = hwpunit_to_px(
+                        crate::renderer::float_placement::signed_hwpunit(
+                            table.common.vertical_offset,
+                        )
+                        .max(0),
+                        self.dpi,
+                    );
+                    let source_offset_honored = vertical_offset_px <= 0.5
+                        || fragment_placement.is_none_or(|placement| {
+                            placement.table_top + 0.5 >= actual_anchor + vertical_offset_px
+                        });
                     if std::env::var("RHWP_TABLE_DRIFT").is_ok() {
                         eprintln!(
                             "TABLE_STORED_FIRST_FRAME: pi={} source_anchor={:.8} flow_host={:.8} placement={:?} frame={:.8} fits={}",
@@ -1303,6 +1526,7 @@ impl TypesetEngine {
                                 || declared_row_boundary)))
                         && flow_bottom_px <= source_first_fragment_flow_bottom + 0.5
                         && placed_frame_fits
+                        && source_offset_honored
                         // 뒤쪽 셀의 변경은 첫 상자의 빈 물리 띠를 지우지 않는다.
                         // 실제 첫 조각 소유 행의 변경만 이 생산 결과를 무효화한다.
                         && !self.render_normalization.frame_prefix_reflowed(
@@ -1362,10 +1586,30 @@ impl TypesetEngine {
             let anchor =
                 hwpunit_to_px(line.vertical_pos - st.vpos_page_base.unwrap_or(0), self.dpi);
             let frame = hwpunit_to_px(table.common.height as i32, self.dpi);
-            if frame <= 0.0
-                || (anchor - st.current_height).abs() > 0.5
-                || anchor + frame > table_available + 0.5
-            {
+            // 같은 호스트의 뒤 인라인 표가 위·아래 여백까지 이 저장 줄을
+            // 차지하면 그 줄의 vpos는 부동 표 첫 조각의 원점이 아니다.
+            let following_inline_owns_line = st.profile.hwp5_stored_pagination_layout()
+                && fragment_placement.is_some()
+                && para.controls[input.source.control_index + 1..]
+                    .iter()
+                    .enumerate()
+                    .any(|(offset, control)| {
+                        matches!(control, crate::model::control::Control::Table(inline)
+                            if inline.common.treat_as_char
+                                && crate::renderer::composer::stored_owned_tac_line(
+                                    para, input.source.control_index + 1 + offset,
+                                )
+                                .is_some_and(|(_, owner)| std::ptr::eq(owner, line)))
+                    });
+            let actual_top = if following_inline_owns_line {
+                fragment_placement?.table_top
+            } else {
+                if (anchor - st.current_height).abs() > 0.5 {
+                    return None;
+                }
+                anchor
+            };
+            if frame <= 0.0 || actual_top + frame > table_available + 0.5 {
                 return None;
             }
             let mut bottom = 0.0;
@@ -1517,7 +1761,8 @@ impl TypesetEngine {
                 prepared
                     .source_text_first_frame_height
                     .or(prepared
-                        .source_single_cell_row_frames
+                        .source_row_frames
+                        .as_ref()
                         .map(|frame| frame.opening_height))
                     .map_or(base, |height| {
                         base.min(
@@ -1766,6 +2011,17 @@ impl TypesetEngine {
             }
             (owners > 0).then_some((row, remainder))
         });
+        // 앞에 둔 앵커 줄과 같은 단에서만 마지막 줄 간격을 제외한 첫 행을
+        // 쓴다. 기존 완전 행 컷으로 전달해 스캔·방출·그리기가 같은 높이를 쓴다.
+        let source_complete_frame_last_row = source_complete_frame_last_row.or_else(|| {
+            let height = prepared.computed_host_tail.as_ref()?.opening_row_height?;
+            (!is_continuation
+                && on_host_frame
+                && cursor_row == 0
+                && start_cut.is_empty()
+                && height <= avail_for_rows)
+                .then_some((0, height))
+        });
         let scan_row_count = source_complete_frame_last_row
             .map_or(scan_row_count, |(row, _)| scan_row_count.min(row + 1));
         // 후속 host의 양수 vpos rewind는 표 continuation이 새 source page에서
@@ -1874,7 +2130,38 @@ impl TypesetEngine {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let avail_for_rows = accepted_frame_bottom.map_or(avail_for_rows, |bottom| {
+        // A floating RowBreak continuation leaves room for its bottom caption
+        // at the page limit, including a stored blank caption line. Only the
+        // terminal fragment places the caption in flow.
+        let continued_caption_bottom = if is_continuation
+            && !input.row_cursor_is_nested
+            && std::ptr::eq(row_geometry_table, table)
+            && !table.common.treat_as_char
+            && table.layout_page_break() == crate::model::table::TablePageBreak::RowBreak
+            && mt.caption_height > 0.0
+        {
+            table
+                .caption
+                .as_ref()
+                .filter(|caption| {
+                    caption.direction == crate::model::shape::CaptionDirection::Bottom
+                })
+                .map(|caption| {
+                    crate::renderer::float_placement::single_cell_page_fragment_bottom(
+                        table,
+                        st.available_height().min(st.inline_flow_column().height),
+                        self.dpi,
+                    ) - mt.caption_height
+                        - hwpunit_to_px(i32::from(caption.spacing), self.dpi)
+                })
+        } else {
+            None
+        };
+        let scan_bottom = match (accepted_frame_bottom, continued_caption_bottom) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let avail_for_rows = scan_bottom.map_or(avail_for_rows, |bottom| {
             let top = fragment_placement.map_or(
                 st.current_height + host_before_overhead + vert_offset_overhead,
                 |placement| placement.table_top,
@@ -1920,9 +2207,9 @@ impl TypesetEngine {
             );
             // 내용 컷이 이미 소비한 원본 하단 inset을 빈 띠 예산에서 되돌리지 않는다.
             // 현재 각주 등으로 좁아진 본문과 인증한 이어받기 프레임의 교집합이다.
-            let bottom = accepted_frame_bottom
+            let bottom = scan_bottom
                 .map_or(bounds.content_bottom, |saved| bounds.content_bottom.min(saved));
-            let blank_bottom = accepted_frame_bottom
+            let blank_bottom = scan_bottom
                 .map_or(bounds.blank_bottom, |saved| bounds.blank_bottom.min(saved));
             let top = fragment_placement.map_or(
                 fragment_flow_origin + host_before_overhead + vert_offset_overhead,
@@ -1982,9 +2269,39 @@ impl TypesetEngine {
             - vert_offset_overhead)
             .max(0.0);
 
+        // 글줄보다 앞에 저장된 표는 그 줄을 이어받기 뒤에 남겨 둔다.
+        // 앞 본문 바로 뒤의 첫 조각은 예산이 예약한 바깥 위 여백에서 시작한다.
+        let table_leads_host_line = (st.profile.hwp5_stored_pagination_layout()
+            || st.profile.hwpx_stored_layout())
+            && !st.profile.session_edited()
+            && table.row_count > 1
+            && table.layout_page_break() == crate::model::table::TablePageBreak::RowBreak
+            && table.caption.is_none()
+            && !table.repeat_header
+            && table_footnotes.is_empty()
+            && crate::renderer::float_placement::is_para_topbottom_float(&table.common)
+            && table.common.flow_with_text
+            && !table.common.allow_overlap
+            && table.common.vertical_offset == 0
+            && matches!(para.controls.as_slice(), [Control::Table(_)])
+            && para_has_visible_text(para)
+            && para.control_text_positions().first() == Some(&0)
+            && !st.pre_emitted_host_paras.contains(&para_idx)
+            && table.outer_margin_top > 0
+            && crate::renderer::px_to_hwpunit(host_before_overhead, self.dpi)
+                == i32::from(table.outer_margin_top)
+            && st.current_items.last().is_some_and(|item| {
+                matches!(item, crate::renderer::pagination::PageItem::FullParagraph { para_index }
+                    if para_index.checked_add(1) == Some(para_idx)
+                        && input.source.paragraphs_all.get(*para_index)
+                            .is_some_and(|previous| previous.controls.is_empty()
+                                && para_has_non_whitespace_text(previous)))
+            });
+
         FragmentBudget {
             fragment_opens_outer_top,
             physical_content_limit,
+            fragment_flow_origin,
             caption_extra,
             host_before_overhead,
             terminal_outer_bottom_overhead,
@@ -1995,6 +2312,7 @@ impl TypesetEngine {
             // 내용 예산에서 실제 수용한 원본 종료선을 방출에도 전달한다.
             // 일반 행 프레임이 없는 병합 블록에서도 같은 인증을 보존한다.
             source_frame_bottom: accepted_frame_bottom.or(source_frame_bottom),
+            accepted_continuation_frame: accepted_frame_bottom.is_some(),
             fragment_placement: fragment_placement
                 .or_else(|| self.stored_header_fragment_placement(st, input, host_before_overhead))
                 .or_else(|| {
@@ -2002,9 +2320,10 @@ impl TypesetEngine {
                         && cursor_row == 0
                         && start_cut.is_empty()
                         && std::ptr::eq(row_geometry_table, table)
-                        && crate::renderer::float_placement::stored_rowbreak_opening_uses_host_budget(
-                            st.profile, para, table,
-                        ))
+                        && (table_leads_host_line
+                            || crate::renderer::float_placement::stored_rowbreak_opening_uses_host_budget(
+                                st.profile, para, table,
+                            )))
                     .then(|| {
                         // 예산에서 이미 예약한 원점을 paint가 같은 좌표계로 소비한다.
                         // 기존 반복 여백 분기에서 원점을 다시 추정하거나 여백을 중복하지 않는다.

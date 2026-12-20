@@ -34,16 +34,9 @@ impl TypesetState {
                 });
         }
         let dpi = self.data.layout.dpi;
-        let source_origin_hu =
-            if crate::renderer::stored_page_origin::stored_first_margin_is_page_relative(
-                para, next, styles, dpi,
-            ) {
-                0
-            } else {
-                crate::renderer::float_placement::stored_table_column_origin(
-                    para, next, false, None, dpi,
-                )?
-            };
+        let source_origin_hu = crate::renderer::float_placement::stored_table_column_origin(
+            para, next, false, None, styles, dpi,
+        )?;
         Some(StoredColumnFrame {
             source_origin_hu,
             column_anchor_y: self.data.vpos_col_anchor,
@@ -55,6 +48,7 @@ impl TypesetState {
         &mut self,
         para_index: usize,
         paragraphs: &[Paragraph],
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
     ) {
         if self.data.col_count == 1 {
             self.data.vpos_prev_layout_para = Some(para_index);
@@ -95,7 +89,7 @@ impl TypesetState {
                     // Whole paragraph-following tables keep the column's
                     // source axis in paint. A table opening the column owns
                     // the same initial origin as build_single_column.
-                    self.seed_whole_table_column_origin(para_index, paragraphs);
+                    self.seed_whole_table_column_origin(para_index, paragraphs, styles);
                 } else {
                     self.data.vpos_page_base = None;
                     self.data.vpos_lazy_base = None;
@@ -113,6 +107,7 @@ impl TypesetState {
         &mut self,
         para_index: usize,
         paragraphs: &[Paragraph],
+        styles: &crate::renderer::style_resolver::ResolvedStyleSet,
     ) {
         if let Some(&PageItem::Table {
             para_index: first,
@@ -138,6 +133,7 @@ impl TypesetState {
                         self.data
                             .paragraph_float_placements
                             .get(&(first, control_index)),
+                        styles,
                         self.data.layout.dpi,
                     )
                 });
@@ -282,6 +278,50 @@ impl TypesetState {
                     .map(|seg| seg.vertical_pos + self.data.synthetic_forward_rejected_hu)
             }),
         }
+    }
+
+    /// 저장 단 첫 글줄이 원래 영점보다 아래에서 끝났고, 바로 다음 문단의
+    /// 저장 앵커와 현재 커서가 각각 그 줄의 저장 끝과 실측 끝에 닿는가.
+    pub(in crate::renderer::typeset) fn displaced_stored_successor(
+        &self,
+        paragraphs: &[Paragraph],
+        para_idx: usize,
+        dpi: f64,
+    ) -> bool {
+        use crate::renderer::typeset::is_synthetic_line_seg;
+        use crate::renderer::typeset::paragraph::stored_lines::stored_tail_end_and_advance_hu;
+
+        use crate::renderer::float_placement::source_line_position;
+
+        let Some((owner, end_line, bottom, Some(spacing))) =
+            self.previous_text_content_bottom(paragraphs)
+        else {
+            return false;
+        };
+        let (Some(previous), Some(next)) = (paragraphs.get(owner), paragraphs.get(para_idx)) else {
+            return false;
+        };
+        let (Some(first), Some(anchor)) = (previous.line_segs.first(), next.line_segs.first())
+        else {
+            return false;
+        };
+        let Some(source_anchor) = source_line_position(next, 0) else {
+            return false;
+        };
+        let epsilon = dpi / 7200.0;
+        owner.checked_add(1) == Some(para_idx)
+            && end_line == previous.line_segs.len()
+            && !self.profile.session_edited()
+            && !previous.cell_format_vpos_dirty
+            && !next.cell_format_vpos_dirty
+            && !next.stored_text_partition_is_dirty()
+            && !is_synthetic_line_seg(first)
+            && !is_synthetic_line_seg(anchor)
+            && source_line_position(previous, 0) == Some(0)
+            && source_anchor > 0
+            && stored_tail_end_and_advance_hu(previous).is_some_and(|(end, _)| end == source_anchor)
+            && (self.current_height - bottom - spacing).abs() <= epsilon
+            && self.current_height > crate::renderer::hwpunit_to_px(source_anchor, dpi) + epsilon
     }
 
     /// 같은 문단의 인라인 표시와 흐름을 전진시키지 않은 표 뒤에서도 글줄 소유를 유지한다.

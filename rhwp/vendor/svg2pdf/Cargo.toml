@@ -1,6 +1,13 @@
 [package]
 rust-version = "1.93.1"
-include = ["/Cargo.toml", "/src/**", "/README.md", "/RHWP_PATCHES.md", "/LICENSE-*", "/NOTICE"]
+include = [
+    "/Cargo.toml",
+    "/src/**",
+    "/README.md",
+    "/RHWP_PATCHES.md",
+    "/LICENSE-*",
+    "/NOTICE"
+]
 name = "rhwp-svg2pdf"
 description = "rhwp SVG-to-PDF compatibility backend based on svg2pdf 0.13.0; not an official upstream release"
 publish = ["crates-io"]
@@ -20,7 +27,10 @@ bench = false
 default = ["image", "filters", "text"]
 image = ["dep:image"]
 filters = ["image", "dep:tiny-skia", "resvg/raster-images"]
-text = ["usvg/text", "resvg/text", "dep:siphasher", "dep:subsetter", "dep:ttf-parser", "dep:fontdb"]
+text = [
+    "usvg/text", "resvg/text", "dep:siphasher",
+    "dep:subsetter", "dep:ttf-parser", "dep:fontdb",
+]
 
 [dependencies]
 miniz_oxide = "0.8"

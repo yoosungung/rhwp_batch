@@ -8,7 +8,7 @@ Tracking edwardkim/rhwp **v0.9.1**.
 > 1. **변환**: HWP/HWPX → JSON (텍스트·표·이미지 포함)
 > 2. **생성**: 양식(template) HWP + JSON → 채워진 HWP (배치 모드 1급 시민)
 
-> ⚠️ **v0.8.7** — upstream [`rhwp` v0.8.7](https://github.com/edwardkim/rhwp/releases/tag/v0.8.7) 추적.
+> ⚠️ **v0.9.3** — upstream [`rhwp` v0.9.3](https://github.com/edwardkim/rhwp/releases/tag/v0.9.3) 추적.
 > Linux·macOS 바이너리는 [GitHub Releases](https://github.com/yoosungung/rhwp_batch/releases)에서 받을 수 있다.
 > 진척 상황은 [ROADMAP.md](ROADMAP.md), 기술 설계는 [DESIGN.md](DESIGN.md),
 > 기여자 작업 규칙은 [CLAUDE.md](CLAUDE.md) 참조.

@@ -2,9 +2,10 @@
 use crate::renderer::typeset::{
     hwpunit_to_px, is_synthetic_line_seg, native_near_top_reset_exceeds_remaining,
     near_top_reset_page_is_barely_started, page_holds_only_fresh_table_continuation,
-    page_item_para_index, para_has_visible_text, para_hosts_page_anchored_block,
-    para_is_page_bottom_fixed_table_anchor, stored_vpos_top_collision, ColumnBreakType, ColumnType,
-    Control, MeasuredTable, Paragraph, ResolvedStyleSet, TypesetEngine, TypesetState,
+    page_item_para_index, page_item_vpos_base, para_has_visible_text,
+    para_hosts_page_anchored_block, para_is_page_bottom_fixed_table_anchor,
+    stored_vpos_top_collision, ColumnBreakType, ColumnType, Control, MeasuredTable, Paragraph,
+    ResolvedStyleSet, TypesetEngine, TypesetState,
 };
 impl TypesetEngine {
     #[allow(clippy::too_many_arguments)]
@@ -364,6 +365,20 @@ impl TypesetEngine {
                         para,
                         crate::renderer::px_to_hwpunit(st.layout.body_area.height, self.dpi),
                     );
+                // [#10447] 첫 줄이 자기 자리차지 개체 아래로 밀린 문단은 첫 줄 vpos 가
+                // `문단 원점 + 개체 상자` 다. 그 원점이 0 이면 vpos 0 인 첫 줄과 같은 저장
+                // 쪽 되감김이다(2006 동해명칭 보고서 문단 561: 22110 = 0 + 4 + 22106,
+                // 한/글 2020 Print 는 그림과 캡션 줄을 다음 쪽 맨 위에 둔다).
+                let own_band_page_restart = st.col_count == 1
+                    && !profile.session_edited()
+                    && (profile.hwp5_stored_pagination_layout() || profile.hwpx_stored_layout())
+                    && cv > 0
+                    && cv < pv
+                    && pv > 5000
+                    && para.column_type == ColumnBreakType::None
+                    && !para_hosts_page_anchored_block(para)
+                    && crate::renderer::layout::stored_own_band_first_line_origin_hu(para)
+                        == Some(0);
                 // 직전 저장 리셋 뒤의 사다리가 그 구간 내용의 높이를 담지 못했으면 그 끝의
                 // vpos 0 은 이 쪽 기하의 쪽 경계가 아니다(한/글은 다시 흘린다). 증거는 두
                 // 가지다: 저장 줄 없는 보이는 문단에 자리를 남기지 않은 사다리, 저장 줄을
@@ -375,17 +390,24 @@ impl TypesetEngine {
                         para_idx,
                         crate::renderer::px_to_hwpunit(st.layout.body_area.height, self.dpi),
                     );
-                let trigger = if st.col_count > 1 {
-                    if is_distribute {
-                        cv < prev_vpos_end && prev_vpos_end > 0
+                let stale_closed_float_reset = st.col_count == 1
+                    && crate::renderer::typeset::stored_reset_ownership::closed_float_reset_is_stale(
+                        profile, paragraphs, para_idx, &st.current_items,
+                        st.vpos_page_base.or(st.vpos_lazy_base),
+                        st.current_height, self.dpi,
+                    );
+                let trigger = !stale_closed_float_reset
+                    && if st.col_count > 1 {
+                        if is_distribute {
+                            cv < prev_vpos_end && prev_vpos_end > 0
+                        } else {
+                            cv < pv && pv > 5000
+                        }
                     } else {
-                        cv < pv && pv > 5000
-                    }
-                } else {
-                    // 큰 개체 줄의 끝만으로 다음 vpos=0을 새 쪽으로 추정하지 않는다.
-                    // 뒤 글줄이 현재 쪽에 들어가는 정상 인쇄도 있으므로, 저장 줄의
-                    // 시작 위치가 충분히 진행한 기존 되감김 조건을 유지한다.
-                    (cv == 0
+                        // 큰 개체 줄의 끝만으로 다음 vpos=0을 새 쪽으로 추정하지 않는다.
+                        // 뒤 글줄이 현재 쪽에 들어가는 정상 인쇄도 있으므로, 저장 줄의
+                        // 시작 위치가 충분히 진행한 기존 되감김 조건을 유지한다.
+                        (cv == 0
                             && pv > 5000
                             && !stored_ladder_misses_content
                             && !hwp3_content_vpos_zero_reset
@@ -407,8 +429,11 @@ impl TypesetEngine {
                         || inline_frame_page_restart
                         || stored_picture_group_reset
                         || coanchored_host_reset
+                        || own_band_page_restart
+                        || self.stored_leading_float_frame(st, paragraphs, para_idx, measured_tables, styles)
+                            .is_some_and(|frame| frame.restart)
                         || reconstructed_source_vpos.is_some()
-                };
+                    };
                 // [#2279 OMIT-fit] spacing-누락 문서군에서 fresh 재계산이 직전
                 // 쪽에서 밀어낸 빈 문단만 담긴 쪽에는 저장 리셋 경계를 적용하지
                 // 않는다 — 한글 fresh 는 그 빈 문단을 다음 쪽 상단에 두고
@@ -499,6 +524,20 @@ impl TypesetEngine {
                             None => false,
                         }
                     };
+                // An automatic HWPX reset cannot own a new page if the
+                // complete inline table fits both the actual remaining frame
+                // and the preceding source frame. A cumulative source axis
+                // outside that frame also cannot certify its page boundary.
+                // The latter occurs after another editor saves a section with
+                // continuous vertical positions but retains a table's old 0.
+                let stale_inline_table_reset = stale_inline_table_reset_at(
+                    st,
+                    paragraphs,
+                    para_idx,
+                    measured_tables,
+                    st.current_height,
+                    self.dpi,
+                );
                 // Plain-text near-top source resets were evaluated against the
                 // accepted stored origin above. Explicit zero/shape/column
                 // boundaries retain their separate ownership contracts.
@@ -508,10 +547,14 @@ impl TypesetEngine {
                     && !st.stored_paragraph_boundary_already_open(paragraphs, para_idx)
                     && !st.stored_boundary_crossed_by_overflow(paragraphs, para_idx, self.dpi)
                     && !stored_boundary_invalidated_by_reflow
+                    && !crate::renderer::typeset::paragraph::stored_lines::stored_blank_prefix_fits_reduced_frame(
+                        st, paragraphs, para_idx, styles,
+                    )
                     && !omit_pushed_empty_page
                     && !hangul2024_refit
                     && !overlay_columndef_separator_break
-                    && !session_stale_reset_override;
+                    && !session_stale_reset_override
+                    && !stale_inline_table_reset;
                 if trigger {
                     // [Task #724] wrap_around active 시 강제 종료 — anchor cs=0
                     // (HWP5 변환본 caption-style) 한정. 일반 wrap_around (anchor cs>0)
@@ -537,7 +580,7 @@ impl TypesetEngine {
                             // 신호지 자리차지 밴드까지 옮기라는 신호가 아니다.
                             // 한글은 밴드를 떠나는 쪽의 흐름 말미에 남기고 본문 아래
                             // 여백으로 흘린다.
-                            st.spill_page_tail_floats(para_idx, para);
+                            st.spill_page_tail_floats(para_idx, para, paragraphs.get(para_idx + 1));
                             st.advance_column_or_new_page_with_storage(storage)?;
                         }
                     }
@@ -546,6 +589,80 @@ impl TypesetEngine {
         };
         Ok(())
     }
+}
+
+/// A stored reset for a complete inline table is stale when the same table
+/// fits the current physical frame and its earlier source frame. Use the same
+/// predicate before absorbing its preceding blank and at the reset itself.
+pub(super) fn stale_inline_table_reset_at(
+    st: &TypesetState,
+    paragraphs: &[Paragraph],
+    para_idx: usize,
+    measured_tables: &[MeasuredTable],
+    current_height: f64,
+    dpi: f64,
+) -> bool {
+    let Some(para) = paragraphs.get(para_idx) else {
+        return false;
+    };
+    let Some(prev_para) = para_idx.checked_sub(1).and_then(|i| paragraphs.get(i)) else {
+        return false;
+    };
+    let Some(prev_line) = prev_para.line_segs.last() else {
+        return false;
+    };
+    let prev_vpos_end = prev_line.vertical_pos.saturating_add(prev_line.line_height);
+    let Some(cv) = para
+        .line_segs
+        .first()
+        .filter(|s| !is_synthetic_line_seg(s))
+        .map(|s| s.vertical_pos)
+    else {
+        return false;
+    };
+    st.profile.hwpx_stored_layout()
+        && st.col_count == 1
+        && cv == 0
+        && para.column_type == ColumnBreakType::None
+        && !st.current_items.is_empty()
+        && para.text.trim().is_empty()
+        && matches!(para.controls.as_slice(), [Control::Table(table)] if table.common.treat_as_char && table.caption.is_none())
+        && para.line_segs.len() == 1
+        && measured_tables
+            .iter()
+            .find(|table| table.para_index == para_idx && table.control_index == 0)
+            .is_some_and(|table| {
+                let source_line = &para.line_segs[0];
+                let spacing = hwpunit_to_px(source_line.line_spacing.max(0), dpi);
+                let required =
+                    hwpunit_to_px(source_line.line_height, dpi).max(table.total_height) + spacing;
+                let previous_spacing = prev_para
+                    .line_segs
+                    .last()
+                    .map_or(0, |line| line.line_spacing.max(0));
+                let source_end = hwpunit_to_px(prev_vpos_end.saturating_add(previous_spacing), dpi);
+                let previous_advance = prev_para.line_segs.last().map_or(0.0, |line| {
+                    hwpunit_to_px(line.line_height.saturating_add(previous_spacing), dpi)
+                });
+                // A physical page may have started within an older
+                // stored frame after an edited table was reflowed.
+                let rebased_source_frame = st
+                    .current_items
+                    .first()
+                    .and_then(|item| page_item_vpos_base(item, paragraphs))
+                    .filter(|origin| *origin > 0)
+                    .is_some_and(|origin| {
+                        let relative_end = source_end - hwpunit_to_px(origin, dpi);
+                        (relative_end - current_height).abs() <= previous_advance
+                    });
+                required.is_finite()
+                    && required > 0.0
+                    && source_end >= 0.0
+                    && current_height + required <= st.available_height()
+                    && (source_end + required <= st.available_height()
+                        || source_end > st.base_available_height() + previous_advance
+                        || rebased_source_frame)
+            })
 }
 
 /// 인라인 도형은 자기 저장 줄 상자를 소유한다. 이전 쪽의 남은 물리 높이에

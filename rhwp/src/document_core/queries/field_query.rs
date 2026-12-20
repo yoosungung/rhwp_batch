@@ -43,6 +43,8 @@ pub struct FieldInfo {
     pub value: String,
     /// field_ranges에서의 인덱스
     pub field_range_index: usize,
+    /// 그 문단에서 필드 컨트롤의 번호. 같은 글자 자리의 필드를 가르는 주소다. 셀 이름 필드는 없다.
+    pub control_index: Option<usize>,
     /// 필드가 속한 리스트 아이디 (한글 커서 좌표계 — [`ListEntry`] 참고)
     pub list_id: u32,
     /// 그 리스트 안에서의 문단 번호
@@ -95,15 +97,24 @@ pub struct CellGrid {
     pub cell_count: usize,
 }
 
+/// 필드 목록의 기존 표시 위치와 HwpCtrl의 UTF-16 스트림 위치는 단위가 다르다.
+#[derive(Clone, Copy)]
+enum FieldPositions {
+    FieldList,
+    Cursor,
+}
+
 /// 리스트 번호를 매기며 걷는 상태.
 struct ListWalk {
+    positions: FieldPositions,
     next_id: u32,
     lists: Vec<ListEntry>,
 }
 
 impl ListWalk {
-    fn new() -> Self {
+    fn new(positions: FieldPositions) -> Self {
         Self {
+            positions,
             next_id: FIRST_SUB_LIST_ID,
             lists: Vec::new(),
         }
@@ -127,8 +138,15 @@ impl DocumentCore {
     /// 둘을 따로 걸으면 리스트 번호가 서로 어긋난다 — 필드가 말하는 `listId` 와 리스트 표의
     /// 아이디가 같은 순회에서 나와야 커서 좌표가 성립한다.
     pub fn collect_fields_and_lists(&self) -> (Vec<FieldInfo>, Vec<ListEntry>) {
+        self.collect_fields_with_positions(FieldPositions::Cursor)
+    }
+
+    fn collect_fields_with_positions(
+        &self,
+        positions: FieldPositions,
+    ) -> (Vec<FieldInfo>, Vec<ListEntry>) {
         let mut result = Vec::new();
-        let mut walk = ListWalk::new();
+        let mut walk = ListWalk::new(positions);
         let mut para_base = 0;
         for (si, sec) in self.document.sections.iter().enumerate() {
             for (pi, para) in sec.paragraphs.iter().enumerate() {
@@ -339,7 +357,16 @@ impl DocumentCore {
 
     /// getFieldList: 모든 필드를 JSON 배열로 반환
     pub fn get_field_list_json(&self) -> String {
-        let fields = self.collect_all_fields();
+        self.field_list_json(FieldPositions::FieldList)
+    }
+
+    /// HwpCtrl의 GetPos·MoveToField와 같은 UTF-16 스트림 좌표로 필드를 반환한다.
+    pub fn get_field_list_for_cursor_json(&self) -> String {
+        self.field_list_json(FieldPositions::Cursor)
+    }
+
+    fn field_list_json(&self, positions: FieldPositions) -> String {
+        let (fields, _) = self.collect_fields_with_positions(positions);
         let entries: Vec<String> = fields
             .iter()
             .map(|fi| {
@@ -349,7 +376,7 @@ impl DocumentCore {
                 let (start_char_idx, end_char_idx) = field_range_bounds(self, fi)
                     .unwrap_or((0, fi.value.chars().count()));
                 format!(
-                    "{{\"fieldId\":{},\"fieldType\":\"{}\",\"cellField\":{},\"name\":{},\"guide\":{},\"command\":{},\"value\":{},\"location\":{},\"startCharIdx\":{},\"endCharIdx\":{},\"editableInForm\":{},\"listId\":{},\"paraInList\":{},\"startPos\":{},\"endPos\":{}}}",
+                    "{{\"fieldId\":{},\"fieldType\":\"{}\",\"cellField\":{},\"name\":{},\"guide\":{},\"command\":{},\"value\":{},\"location\":{},\"startCharIdx\":{},\"endCharIdx\":{},\"editableInForm\":{},\"listId\":{},\"paraInList\":{},\"startPos\":{},\"endPos\":{}{}}}",
                     fi.field.field_id,
                     fi.field.field_type_str(),
                     // 셀 구역 이름(가상 필드)과 문단 안 누름틀은 다른 것이다. `fieldType` 은 둘 다
@@ -363,11 +390,13 @@ impl DocumentCore {
                     start_char_idx,
                     end_char_idx,
                     fi.field.is_editable_in_form(),
-                    // 한글 커서 좌표(list/para/pos) — 웹한글컨트롤 GetPos·MoveToField 가 쓴다.
                     fi.list_id,
                     fi.para_in_list,
                     fi.start_pos,
                     fi.end_pos,
+                    fi.control_index
+                        .map(|ci| format!(",\"controlIndex\":{ci}"))
+                        .unwrap_or_default(),
                 )
             })
             .collect();
@@ -1351,6 +1380,62 @@ impl DocumentCore {
         Ok(r#"{"ok":true}"#.to_string())
     }
 
+    /// 중첩 표까지 cellPath 로 가리킨 문단의 커서 위치에서 필드를 제거한다.
+    ///
+    /// 삽입 짝 `insert_click_here_field_at_by_path` 와 같은 주소를 받는다. 문단이나 필드를 찾지
+    /// 못하면 문서를 바꾸지 않고 에러를 반환한다.
+    pub fn remove_field_at_by_path(
+        &mut self,
+        section_idx: usize,
+        parent_para_idx: usize,
+        path: &[(usize, usize, usize)],
+        char_offset: usize,
+    ) -> Result<String, HwpError> {
+        let (&(outer_ctrl, outer_cell, _), &(_, _, inner_para)) = path
+            .first()
+            .zip(path.last())
+            .ok_or_else(|| HwpError::InvalidField("cellPath가 비어 있음".into()))?;
+        let target = self.resolve_paragraph_by_path(section_idx, parent_para_idx, path)?;
+        find_field_ctrl_idx_in_para(target, char_offset)
+            .ok_or_else(|| HwpError::InvalidField("커서 위치에 누름틀 필드 없음".into()))?;
+
+        let para = self.get_cell_paragraph_mut_by_path(section_idx, parent_para_idx, path)?;
+        let removed = remove_field_in_para(para, char_offset)?;
+        Self::remap_active_field_control(
+            &mut self.active_field,
+            section_idx,
+            parent_para_idx,
+            path,
+            |index| match index.cmp(&removed) {
+                std::cmp::Ordering::Less => Some(index),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(index - 1),
+            },
+        );
+        self.reflow_cell_paragraph_by_path(section_idx, parent_para_idx, path, inner_para);
+        self.recalculate_cell_paragraph_vpos_by_path(
+            section_idx,
+            parent_para_idx,
+            path,
+            inner_para,
+            None,
+        );
+        self.mark_cell_control_dirty(section_idx, parent_para_idx, outer_ctrl);
+        if let Some(section) = self.document.sections.get_mut(section_idx) {
+            section.raw_stream = None;
+        }
+        self.mark_section_dirty(section_idx);
+        self.paginate_if_needed();
+        self.invalidate_page_tree_cache();
+        self.event_log.push(DocumentEvent::CellTextChanged {
+            section: section_idx,
+            para: parent_para_idx,
+            ctrl: outer_ctrl,
+            cell: outer_cell,
+        });
+        Ok(r#"{"ok":true}"#.to_string())
+    }
+
     /// 커서가 진입한 활성 필드를 설정한다 (안내문 렌더링 스킵용).
     ///
     /// 본문 문단: `set_active_field(sec, para, char_offset)`
@@ -1535,51 +1620,27 @@ impl DocumentCore {
 
 /// 문단 내 커서 위치의 필드 범위 정보를 JSON으로 반환한다.
 fn field_info_at_in_para(para: &Paragraph, char_offset: usize) -> String {
-    for fr in &para.field_ranges {
-        if fr.start_char_idx != fr.end_char_idx || char_offset != fr.start_char_idx {
-            continue;
-        }
-        if let Some(Control::Field(field)) = para.controls.get(fr.control_idx) {
-            if field.field_type != FieldType::ClickHere {
-                continue;
-            }
-            let guide = field.guide_text().unwrap_or("");
-            return format!(
-                "{{\"inField\":true,\"fieldId\":{},\"fieldType\":\"{}\",\"startCharIdx\":{},\"endCharIdx\":{},\"isGuide\":true,\"guideName\":{},\"editableInForm\":{}}}",
-                field.field_id,
-                field.field_type_str(),
-                fr.start_char_idx,
-                fr.end_char_idx,
-                json_escape(guide),
-                field.is_editable_in_form(),
-            );
-        }
-    }
+    click_here_info(para, None, char_offset).unwrap_or_else(|| r#"{"inField":false}"#.into())
+}
 
-    for fr in &para.field_ranges {
-        if let Some(Control::Field(field)) = para.controls.get(fr.control_idx) {
-            if field.field_type != FieldType::ClickHere {
-                continue;
-            }
-            // 커서가 필드 범위 내에 있는지 확인 (start 이상, end 이하)
-            // end가 exclusive이므로 커서가 end 위치에 있으면 필드 "끝"에 있는 것
-            if char_offset >= fr.start_char_idx && char_offset <= fr.end_char_idx {
-                let is_guide = fr.start_char_idx == fr.end_char_idx;
-                let guide = field.guide_text().unwrap_or("");
-                return format!(
-                    "{{\"inField\":true,\"fieldId\":{},\"fieldType\":\"{}\",\"startCharIdx\":{},\"endCharIdx\":{},\"isGuide\":{},\"guideName\":{},\"editableInForm\":{}}}",
-                    field.field_id,
-                    field.field_type_str(),
-                    fr.start_char_idx,
-                    fr.end_char_idx,
-                    is_guide,
-                    json_escape(guide),
-                    field.is_editable_in_form(),
-                );
-            }
-        }
-    }
-    r#"{"inField":false}"#.to_string()
+/// 선택한 누름틀의 현재 범위를 사용한다. 인접한 빈 필드도 양 끝의 글자 위치를 공유할 수 있다.
+pub(super) fn click_here_info(
+    para: &Paragraph,
+    preferred: Option<usize>,
+    offset: usize,
+) -> Option<String> {
+    let (range, field) = click_here_range_at(para, offset, preferred)?;
+    Some(format!(
+        r#"{{"inField":true,"fieldId":{},"fieldType":"{}","startCharIdx":{},"endCharIdx":{},"isGuide":{},"guideName":{},"editableInForm":{},"controlIndex":{}}}"#,
+        field.field_id,
+        field.field_type_str(),
+        range.start_char_idx,
+        range.end_char_idx,
+        range.start_char_idx == range.end_char_idx,
+        json_escape(field.guide_text().unwrap_or("")),
+        field.is_editable_in_form(),
+        range.control_idx,
+    ))
 }
 
 /// 문단에서 필드를 수집한다 (재귀: 표 셀, 글상자 내부 포함).
@@ -1611,21 +1672,25 @@ fn collect_fields_from_paragraph(
                 String::new()
             };
 
+            let start_pos = field_content_start(para, fri, walk.positions);
+            let content_units = if fr.start_char_idx == fr.end_char_idx {
+                guide_units(para, fr.control_idx, walk.positions)
+            } else {
+                match walk.positions {
+                    FieldPositions::FieldList => fr.end_char_idx.saturating_sub(fr.start_char_idx),
+                    FieldPositions::Cursor => text_stream_units(value.chars()),
+                }
+            };
             result.push(FieldInfo {
                 field: field.clone(),
                 location: base_location.clone(),
                 value,
                 field_range_index: fri,
+                control_index: Some(fr.control_idx),
                 list_id,
                 para_in_list,
-                start_pos: field_content_start(para, fri),
-                // 끝은 시작 + **내용 길이**다. 빈 누름틀의 내용은 한글이 채워 넣는 안내문이다.
-                end_pos: field_content_start(para, fri)
-                    + if fr.start_char_idx == fr.end_char_idx {
-                        guide_units(para, fr.control_idx)
-                    } else {
-                        fr.end_char_idx - fr.start_char_idx
-                    },
+                start_pos,
+                end_pos: start_pos + content_units,
             });
         }
     }
@@ -1690,6 +1755,7 @@ fn collect_fields_from_paragraph(
                             location: loc,
                             value,
                             field_range_index: 0,
+                            control_index: None,
                             // 셀 필드는 셀 리스트 그 자체를 가리킨다 — 커서는 첫 문단 0 위치다.
                             list_id: cell_list_id,
                             para_in_list: 0,
@@ -1916,13 +1982,13 @@ pub(crate) fn select_start_pos(para: &Paragraph) -> usize {
 ///
 /// 원본 바이트로 확인한 세 규칙(영수증 서식 6개 필드 전수 일치):
 ///
-/// 1. 글자 하나는 1칸.
+/// 1. 본문 글자는 UTF-16 코드 유닛 수만큼, 탭은 8칸을 차지한다.
 /// 2. 확장 컨트롤(표·개체·누름틀 시작/끝)은 8칸. 누름틀 하나가 시작·끝 **두 개**를 낸다.
 /// 3. **빈 누름틀은 안내문 글자를 스트림에 담는다.** rhwp 는 적재 때 그것을 지우지만
 ///    한글은 파일을 열며 다시 채운다 — 그래서 그 뒤 위치가 안내문 길이만큼 밀린다.
 pub(crate) fn stream_pos(para: &Paragraph, char_idx: usize) -> usize {
     let control_positions = para.control_text_positions();
-    let mut units = char_idx + tab_padding(para, char_idx);
+    let mut units = text_stream_units(para.text.chars().take(char_idx));
 
     // 필드가 아닌 확장 컨트롤 — 자기 자리에서 8칸.
     //
@@ -1949,7 +2015,7 @@ pub(crate) fn stream_pos(para: &Paragraph, char_idx: usize) -> usize {
         if fr.end_char_idx <= char_idx {
             units += EXTENDED_CTRL_UNITS;
             if fr.start_char_idx == fr.end_char_idx {
-                units += guide_units(para, fr.control_idx);
+                units += guide_units(para, fr.control_idx, FieldPositions::Cursor);
             }
         }
     }
@@ -1996,25 +2062,23 @@ fn ctrl_stream_units(ctrl: &Control) -> usize {
     }
 }
 
-/// 탭이 스트림에서 더 차지하는 칸 수.
-///
-/// 파서는 탭(`0x0009`)을 **글자 하나** `'\t'` 로 담는데 한글 스트림에서 탭은 **8칸**이다
-/// (`parse_para_text` 의 탭 가지가 `pos += 16` 으로 넘어간다 — 16바이트 = 8 코드 유닛).
-/// 그래서 탭이 든 문단은 그 뒤 자리가 탭 하나당 7칸씩 앞당겨져 보였다. 누름틀 좌표가
-/// 어긋나는 결함이라, 오라클 실측(`InsertTab` 뒤 캐럿 3 → 11)으로 확인하고 여기서 메운다.
-fn tab_padding(para: &Paragraph, char_idx: usize) -> usize {
-    para.text
-        .chars()
-        .take(char_idx)
-        .filter(|c| *c == '\t')
-        .count()
-        * (EXTENDED_CTRL_UNITS - 1)
+/// 모델 글자를 문단 스트림의 폭으로 합산한다. 탭과 보조 평면 문자도 저장 모델과 같은 폭이다.
+fn text_stream_units(chars: impl Iterator<Item = char>) -> usize {
+    chars
+        .map(|ch| Paragraph::char_stream_len(ch) as usize)
+        .sum()
 }
 
 /// 빈 누름틀이 스트림에 담는 안내문 길이(글자 수). 안내문이 없으면 0.
-fn guide_units(para: &Paragraph, control_idx: usize) -> usize {
+fn guide_units(para: &Paragraph, control_idx: usize, positions: FieldPositions) -> usize {
     match para.controls.get(control_idx) {
-        Some(Control::Field(field)) => field.guide_text().map(|g| g.chars().count()).unwrap_or(0),
+        Some(Control::Field(field)) => field
+            .guide_text()
+            .map(|guide| match positions {
+                FieldPositions::FieldList => guide.chars().count(),
+                FieldPositions::Cursor => guide.encode_utf16().count(),
+            })
+            .unwrap_or(0),
         _ => 0,
     }
 }
@@ -2035,20 +2099,35 @@ pub(crate) fn stream_len(para: &Paragraph) -> usize {
 /// [`stream_pos`] 를 그대로 쓰면 안 된다 — 그 함수는 "그 자리의 글자"를 기준으로 세기 때문에
 /// 빈 누름틀에서는 **자기 FIELD_END 와 자기 안내문까지** 앞선 것으로 친다. 내용의 시작은
 /// 자기 FIELD_BEGIN **바로 뒤**다.
-pub(crate) fn field_content_start(para: &Paragraph, field_range_index: usize) -> usize {
+fn field_content_start(
+    para: &Paragraph,
+    field_range_index: usize,
+    positions: FieldPositions,
+) -> usize {
     let Some(own) = para.field_ranges.get(field_range_index) else {
         return 0;
     };
     let control_positions = para.control_text_positions();
-    let mut units = own.start_char_idx + tab_padding(para, own.start_char_idx);
+    let prefix = para.text.chars().take(own.start_char_idx);
+    let mut units = match positions {
+        // getFieldList는 탭 슬롯을 펼치되 보조 평면 글자도 한 글자로 센다.
+        FieldPositions::FieldList => {
+            own.start_char_idx + prefix.filter(|ch| *ch == '\t').count() * (EXTENDED_CTRL_UNITS - 1)
+        }
+        FieldPositions::Cursor => text_stream_units(prefix),
+    };
 
+    // 같은 글자 자리의 슬롯은 컨트롤 차례로 놓인다. 자기 FIELD_BEGIN 뒤의 것은 세지 않는다.
+    let before_own = |pos: usize, ci: usize| {
+        pos < own.start_char_idx || (pos == own.start_char_idx && ci < own.control_idx)
+    };
     for (ci, ctrl) in para.controls.iter().enumerate() {
         if matches!(ctrl, Control::Field(_)) {
             continue;
         }
         if control_positions
             .get(ci)
-            .is_some_and(|pos| *pos <= own.start_char_idx)
+            .is_some_and(|pos| before_own(*pos, ci))
         {
             units += ctrl_stream_units(ctrl);
         }
@@ -2058,13 +2137,17 @@ pub(crate) fn field_content_start(para: &Paragraph, field_range_index: usize) ->
         if i == field_range_index {
             continue; // 자기 것은 아래에서 시작 코드만 더한다
         }
-        if fr.start_char_idx <= own.start_char_idx {
+        if before_own(fr.start_char_idx, fr.control_idx) {
             units += EXTENDED_CTRL_UNITS;
         }
-        if fr.end_char_idx <= own.start_char_idx {
+        // 앞 글자에서 끝난 필드의 끝, 또는 같은 자리에서 자기보다 먼저 열고 닫힌 빈 필드의 끝.
+        if fr.end_char_idx < own.start_char_idx
+            || (fr.end_char_idx == own.start_char_idx
+                && (fr.start_char_idx < own.start_char_idx || fr.control_idx < own.control_idx))
+        {
             units += EXTENDED_CTRL_UNITS;
             if fr.start_char_idx == fr.end_char_idx {
-                units += guide_units(para, fr.control_idx);
+                units += guide_units(para, fr.control_idx, positions);
             }
         }
     }
@@ -2084,7 +2167,7 @@ pub(crate) fn field_content_start(para: &Paragraph, field_range_index: usize) ->
 pub(crate) fn caret_stops(para: &Paragraph) -> Vec<usize> {
     let mut stops = Vec::new();
     for (fri, _) in para.field_ranges.iter().enumerate() {
-        let content = field_content_start(para, fri);
+        let content = field_content_start(para, fri, FieldPositions::Cursor);
         stops.push(content.saturating_sub(EXTENDED_CTRL_UNITS)); // 시작 코드 앞
         stops.push(content);
     }
@@ -2116,7 +2199,7 @@ pub(crate) fn word_starts(para: &Paragraph) -> Vec<usize> {
     let mut starts = vec![leading_anchor_pos(para)];
 
     for (fri, _) in para.field_ranges.iter().enumerate() {
-        let content = field_content_start(para, fri);
+        let content = field_content_start(para, fri, FieldPositions::Cursor);
         starts.push(content.saturating_sub(EXTENDED_CTRL_UNITS));
         starts.push(content);
     }
@@ -2127,7 +2210,8 @@ pub(crate) fn word_starts(para: &Paragraph) -> Vec<usize> {
     for i in 1..chars.len() {
         if chars[i - 1].is_whitespace()
             && !chars[i].is_whitespace()
-            && stream_pos(para, i) == stream_pos(para, i - 1) + 1
+            && stream_pos(para, i)
+                == stream_pos(para, i - 1) + Paragraph::char_stream_len(chars[i - 1]) as usize
         {
             starts.push(stream_pos(para, i));
         }
@@ -2194,6 +2278,64 @@ fn code_unit_pos(para: &Paragraph, char_idx: usize, control_idx: usize) -> usize
         .last()
         .map(|last| *last as usize + 1)
         .unwrap_or_else(|| (para.char_count as usize).saturating_sub(1))
+}
+
+/// 문단과 그 안의 표 칸·글상자에서 번호가 `field_id` 인 누름틀을 깊이에 상관없이 찾는다.
+pub(crate) fn find_click_here(para: &Paragraph, field_id: u32) -> Option<&Field> {
+    let own = para.controls.iter().find_map(|ctrl| match ctrl {
+        Control::Field(field) if is_click_here(field, field_id) => Some(field),
+        _ => None,
+    });
+    own.or_else(|| {
+        para.controls.iter().find_map(|ctrl| match ctrl {
+            Control::Table(table) => table
+                .cells
+                .iter()
+                .flat_map(|cell| &cell.paragraphs)
+                .find_map(|inner| find_click_here(inner, field_id)),
+            Control::Shape(shape) => shape
+                .drawing()?
+                .text_box
+                .as_ref()?
+                .paragraphs
+                .iter()
+                .find_map(|inner| find_click_here(inner, field_id)),
+            _ => None,
+        })
+    })
+}
+
+/// [`find_click_here`] 와 같은 순서로 찾아 누름틀을 가진 문단과 컨트롤 번호를 돌려준다.
+pub(crate) fn find_click_here_mut(
+    para: &mut Paragraph,
+    field_id: u32,
+) -> Option<(&mut Paragraph, usize)> {
+    let own = para
+        .controls
+        .iter()
+        .position(|ctrl| matches!(ctrl, Control::Field(field) if is_click_here(field, field_id)));
+    if let Some(control_idx) = own {
+        return Some((para, control_idx));
+    }
+    para.controls.iter_mut().find_map(|ctrl| match ctrl {
+        Control::Table(table) => table
+            .cells
+            .iter_mut()
+            .flat_map(|cell| &mut cell.paragraphs)
+            .find_map(|inner| find_click_here_mut(inner, field_id)),
+        Control::Shape(shape) => shape
+            .drawing_mut()?
+            .text_box
+            .as_mut()?
+            .paragraphs
+            .iter_mut()
+            .find_map(|inner| find_click_here_mut(inner, field_id)),
+        _ => None,
+    })
+}
+
+fn is_click_here(field: &Field, field_id: u32) -> bool {
+    field.field_id == field_id && field.field_type == FieldType::ClickHere
 }
 
 /// 문단 CTRL_DATA 레코드의 필드 이름 부분을 새 이름으로 다시 쓴다.
@@ -2433,6 +2575,13 @@ pub(crate) fn collect_max_field_id(para: &Paragraph, max_id: &mut u32) {
                     }
                 }
             }
+            Control::Equation(eq) => {
+                if let Some(caption) = &eq.caption {
+                    for cap_para in &caption.paragraphs {
+                        collect_max_field_id(cap_para, max_id);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -2571,30 +2720,32 @@ pub(crate) fn insert_field_in_para(
 
 /// 문단에서 커서 위치의 ClickHere 필드 컨트롤 인덱스를 반환한다.
 fn find_field_ctrl_idx_in_para(para: &Paragraph, char_offset: usize) -> Option<usize> {
-    // 인접 누름틀 경계에서는 앞 누름틀의 끝과 다음 빈 누름틀의 시작이
-    // 같은 charOffset을 공유한다. 새 빈 누름틀을 먼저 잡아야 첫 입력이
-    // 앞 누름틀 값으로 붙지 않는다.
-    for fr in &para.field_ranges {
-        if fr.start_char_idx == fr.end_char_idx && char_offset == fr.start_char_idx {
-            if let Some(Control::Field(field)) = para.controls.get(fr.control_idx) {
-                if field.field_type == FieldType::ClickHere {
-                    return Some(fr.control_idx);
-                }
-            }
-        }
-    }
+    click_here_range_at(para, char_offset, None).map(|(range, _)| range.control_idx)
+}
 
-    for fr in &para.field_ranges {
-        if let Some(Control::Field(field)) = para.controls.get(fr.control_idx) {
-            if field.field_type != FieldType::ClickHere {
-                continue;
-            }
-            if char_offset >= fr.start_char_idx && char_offset <= fr.end_char_idx {
-                return Some(fr.control_idx);
+fn click_here_range_at(
+    para: &Paragraph,
+    offset: usize,
+    preferred: Option<usize>,
+) -> Option<(&FieldRange, &Field)> {
+    let mut containing = None;
+    for range in &para.field_ranges {
+        if preferred.is_some_and(|index| index != range.control_idx)
+            || !(range.start_char_idx..=range.end_char_idx).contains(&offset)
+        {
+            continue;
+        }
+        if let Some(Control::Field(field)) = para.controls.get(range.control_idx) {
+            if field.field_type == FieldType::ClickHere {
+                // 같은 경계의 이전 필드 끝과 다음 빈 필드 중 위치로만 고를 때는 빈 필드가 먼저다.
+                if preferred.is_some() || range.start_char_idx == range.end_char_idx {
+                    return Some((range, field));
+                }
+                containing.get_or_insert((range, field));
             }
         }
     }
-    None
+    containing
 }
 
 /// 문단 내 커서 위치의 누름틀 필드를 제거하고 지운 컨트롤 번호를 돌려준다.

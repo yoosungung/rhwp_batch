@@ -8,6 +8,7 @@
 //! - Stage 4: 그림(Picture) + BinData
 //! - Stage 5: 도형·필드 + 대형 실문서 스모크
 
+mod body_symbols;
 pub mod canonical_defaults;
 pub mod char_shape_tables;
 pub mod char_shapes;
@@ -20,6 +21,7 @@ pub mod header;
 pub mod master_page;
 pub mod package_check;
 pub mod picture;
+mod print_info;
 pub mod roundtrip;
 pub mod section;
 pub mod shape;
@@ -50,7 +52,8 @@ use writer::HwpxZipWriter;
 /// - HWPX 원본: 원본 ZIP 엔트리가 deflate 이고 CRC-32·크기가 `payload` 와 같을 때.
 /// - HWP5 원본: 저장 스트림을 raw deflate 로 풀어 낸 CRC-32·크기가 `payload` 와 같을 때.
 ///   HWP5 읽기는 raw deflate 가 실패하면 zlib 으로도 푸는데, zlib 스트림은 ZIP 엔트리가
-///   될 수 없으므로 raw deflate 로 풀리는지까지 확인한다.
+///   될 수 없으므로 raw deflate 로 풀리는지까지 확인한다. HWP5 저장 스트림에 gzip 꼬리가
+///   붙은 경우에도 ZIP 엔트리에는 deflate 스트림까지만 쓴다.
 fn reusable_deflate(
     data: &crate::model::bin_data::BinDataBytes,
     payload: &[u8],
@@ -73,13 +76,20 @@ fn reusable_deflate(
     )
     .ok()?;
     let crc = crc32();
-    (inflated_size == payload.len() as u64 && inflated.crc().sum() == crc).then_some(
-        crate::model::bin_data::DeflatedZipEntry {
-            crc32: crc,
-            uncompressed_size: payload.len() as u64,
-            compressed_bytes: stored.bytes,
-        },
-    )
+    if inflated_size != payload.len() as u64 || inflated.crc().sum() != crc {
+        return None;
+    }
+    let consumed = usize::try_from(inflated.get_ref().total_in()).ok()?;
+    let mut compressed_bytes = stored.bytes;
+    if consumed == 0 || consumed > compressed_bytes.len() {
+        return None;
+    }
+    compressed_bytes.truncate(consumed);
+    Some(crate::model::bin_data::DeflatedZipEntry {
+        crc32: crc,
+        uncompressed_size: payload.len() as u64,
+        compressed_bytes,
+    })
 }
 
 pub fn serialize_hwpx(doc: &Document) -> Result<Vec<u8>, SerializeError> {
@@ -145,6 +155,12 @@ where
     // 3. Contents/header.xml — Stage 1 동적 생성 (IR 기반)
     let header_xml = header::write_header_with_storage(doc, &ctx, storage)?;
     z.write_deflated("Contents/header.xml", &header_xml)?;
+    use crate::model::document_compatibility::DocumentCompatibility;
+    if let Some(bytes) =
+        DocumentCompatibility::from_records(&doc.doc_info).nonpreset_bytes(&header_xml)
+    {
+        z.write_deflated(DocumentCompatibility::HWPX_ENTRY, &bytes)?;
+    }
     let mut hwp3_page_ownership =
         crate::model::hwp3_page_ownership::PageOwnership::for_document(doc, &header_xml);
     if let Some(bytes) =
@@ -215,23 +231,20 @@ where
 
     // 6. settings.xml — 원본 보존 우선.
     //    하드코딩 상수는 PrintInfo(확대/인쇄 설정) 등을 빠뜨린다.
-    const CROP_SETTINGS_XML: &str = concat!(
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>"#,
-        r#"<ha:HWPApplicationSetting xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0">"#,
-        r#"<ha:CaretPosition listIDRef="0" paraIDRef="0" pos="16"/>"#,
-        r#"<config:config-item-set name="PrintInfo"><config:config-item name="PrintCropMark" type="short">1</config:config-item></config:config-item-set>"#,
-        "</ha:HWPApplicationSetting>",
-    );
-    z.write_deflated(
-        "settings.xml",
-        doc.hwpx_aux_entry("settings.xml").unwrap_or_else(|| {
-            if doc.print_crop_marks() {
-                CROP_SETTINGS_XML.as_bytes()
-            } else {
-                SETTINGS_XML.as_bytes()
-            }
-        }),
-    )?;
+    //    [#10423] 원본 settings.xml 이 없으면(HWP 에서 연 문서) DocInfo `HWPTAG_DOC_DATA` 의
+    //    인쇄 설정을 한글 2022 와 같은 `PrintInfo` 항목으로 옮겨 적는다.
+    let print_info_settings;
+    let settings_xml = match doc.hwpx_aux_entry("settings.xml") {
+        Some(original) => original,
+        None => {
+            print_info_settings = print_info::settings_xml_with_print_info(doc);
+            print_info_settings
+                .as_deref()
+                .unwrap_or(SETTINGS_XML)
+                .as_bytes()
+        }
+    };
+    z.write_deflated("settings.xml", settings_xml)?;
 
     // 6-1. [#3557] Scripts/* — IR 밖 패키지 스크립트 원본 통과. 파서가 aux 로
     //      보존한 것을 그대로 되쓴다(content.hpf 참조는 write_content_hpf 의
@@ -509,6 +522,11 @@ where
     if let Some(marker) = doc.hwpx_aux_entry(HWP5_ORIGIN_HWPX_MARKER_PATH) {
         z.write_deflated(HWP5_ORIGIN_HWPX_MARKER_PATH, marker)?;
     }
+    // [#9039] HWP 줄 규칙을 쓰는 HWPX 계보(`/RhwpHwpxOrigin` = 1) — 다시 열 때 같은 저장
+    // 줄을 XML 규칙으로 다시 짜지 않도록 값을 그대로 옮긴다.
+    if let Some(marker) = doc.hwpx_origin_hwp_line_rules() {
+        z.write_deflated(crate::model::document::HWPX_ORIGIN_HWPX_MARKER_PATH, marker)?;
+    }
     // HWP3-origin 마커 — 재열람 시 hwp3_lineage 복원(왕복 레이아웃 등식).
     if let Some(marker) = doc.hwpx_aux_entry(crate::model::document::HWP3_ORIGIN_HWPX_MARKER_PATH) {
         let encoded = hwp3_page_ownership
@@ -526,6 +544,11 @@ where
             crate::model::document::HWP5_ORIGIN_HWPX_PARAGRAPH_AXIS,
         )?;
     }
+    // 채움 alpha를 바이트로 기록한 패키지는 구버전 복원 옵션으로 다시 열어도 같은 값이다.
+    z.write_deflated(
+        crate::model::document::RHWP_BYTE_ALPHA_HWPX_MARKER_PATH,
+        b"1",
+    )?;
     if doc.layout_profile().hwp3_external_realign() {
         z.write_deflated(
             crate::model::document::HWP3_EXTERNAL_REALIGN_HWPX_PATH,
@@ -1069,6 +1092,7 @@ mod tests {
                 horz_align: HorzAlign::Center,
                 ..Default::default()
             },
+            caption: None,
             attr: 0,
             script: "x < y & z".to_string(),
             font_size: 1000,
@@ -1079,10 +1103,12 @@ mod tests {
             font_name: "HYhwpEQ".to_string(),
             version_info: "Equation Version 60".to_string(),
             implicit_legacy_font: false,
+            align_equation_rows_independently: true,
             raw_ctrl_data: Vec::new(),
             raw_ctrl_seal: None,
             unpositioned_host_frame_seal: None,
             legacy_source_frame_seal: None,
+            implicit_source_frame: None,
         })));
         section.paragraphs.push(para);
         doc.sections.push(section);
@@ -1120,6 +1146,7 @@ mod tests {
                 assert_eq!(eq.baseline, 120);
                 assert_eq!(eq.font_name, "HYhwpEQ");
                 assert_eq!(eq.version_info, "Equation Version 60");
+                assert!(!eq.align_equation_rows_independently);
                 assert!(eq.common.treat_as_char);
                 assert_eq!(eq.common.width, 2400);
                 assert_eq!(eq.common.height, 1200);
@@ -1395,6 +1422,7 @@ mod tests {
         }];
         para.controls.push(Control::Unknown(UnknownControl {
             ctrl_id: 0x1234_5678,
+            ..Default::default()
         }));
         section.paragraphs.push(para);
         doc.sections.push(section);

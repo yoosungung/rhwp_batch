@@ -82,11 +82,18 @@ mod tests {
         let styles = ResolvedStyleSet {
             section_tab_width_bits: Default::default(),
             source_hwp3_native: false,
+            legacy_body_symbols: false,
             word_compat_target: false,
+            word_spacing: Default::default(),
             source_program_projection_slots: Default::default(),
             unsubstituted_font_slots: Default::default(),
             isolated_jamo_font: None,
             script_metrics: Default::default(),
+            hangul2024_layout: false,
+            modern_hft_triangle_advance: false,
+            legacy_hft_symbol_point: false,
+            preserve_hwp2007_hft_round_marker: false,
+            stored_rows_before_hancom_2024: false,
             native_pua_fonts: Default::default(),
             display_only_otf_slots: Default::default(),
             inferred_ttf_requires_selection: false,
@@ -118,6 +125,7 @@ mod tests {
             bullets: Vec::new(),
             kerning_measurement_context: None,
             horizontal_shaping_context: None,
+            word_line_factors: None,
             supplemental_metrics: None,
         };
 

@@ -4,7 +4,6 @@
 //! 원장에 있는 글꼴만 사용자 캐시에 내려받는다.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use super::font_environment::FontEnvironment;
 use crate::error::HwpError;
@@ -14,7 +13,8 @@ use sha2::{Digest, Sha256};
 
 const REGISTRY: &str = include_str!("../../assets/font-rules/font_rule_registry_v2.json");
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
-const GENERIC_WEBFONT: &str = "fonts/NotoSansKR-Regular.woff2";
+const GENERIC_SANS_WEBFONT: &str = "fonts/NotoSansKR-Regular.woff2";
+const GENERIC_SERIF_WEBFONT: &str = "fonts/NotoSerifKR-Regular.woff2";
 const PROJECT_FONT_COMMIT: &str = "7d06d5c706f1d89f1662e739abf2b1b25d2a98e4";
 const NOTO_SERIF: &str = "https://cdn.jsdelivr.net/gh/google/fonts@2fe1e8c6b137fb13041a7cfca6fdcd8a910ea4dc/ofl/notoserif/NotoSerif%5Bwdth,wght%5D.ttf";
 const HANCOM_BATANG: &str =
@@ -305,21 +305,7 @@ fn prepare_resource(source: &str, cache: &Path) -> Result<(PathBuf, String), Str
             if std::env::var_os("RHWP_WEBFONT_OFFLINE").is_some_and(|value| value == "1") {
                 return Err("오프라인 모드이며 검증된 캐시가 없습니다".into());
             }
-            let agent: ureq::Agent = ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(15)))
-                .max_redirects(0)
-                .build()
-                .into();
-            let mut response = agent
-                .get(&url)
-                .call()
-                .map_err(|e| format!("글꼴 다운로드 실패: {e}"))?;
-            let bytes = response
-                .body_mut()
-                .with_config()
-                .limit(MAX_FONT_BYTES as u64)
-                .read_to_vec()
-                .map_err(|e| format!("글꼴 읽기 실패: {e}"))?;
+            let bytes = download_font(&url)?;
             if expected_kopub_hash(&url).is_some_and(|expected| hex(&bytes) != expected) {
                 return Err("공개 원본 글꼴의 SHA-256이 다릅니다".into());
             }
@@ -382,41 +368,78 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Installed-font inventory for repeated preparation in a caller-owned session.
+/// Recreate it when the caller's font directories change. Webfont receipts and
+/// each document's requirements are still evaluated for every preparation.
+#[derive(Clone, Debug)]
+pub struct NativeWebfontInventory {
+    paths: Vec<PathBuf>,
+    installed_names: BTreeSet<String>,
+    compact_postscript: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl NativeWebfontInventory {
+    pub fn new(paths: &[PathBuf]) -> Self {
+        let mut database = usvg::fontdb::Database::new();
+        for path in super::font_paths::search_dirs(paths) {
+            if path.is_dir() {
+                database.load_fonts_dir(path);
+            } else if path.is_file() {
+                let _ = database.load_font_file(path);
+            }
+        }
+        super::font_paths::retain_fontdb_family_aliases(&mut database);
+        let mut installed_names = BTreeSet::new();
+        let mut compact_postscript = BTreeMap::<String, BTreeSet<String>>::new();
+        for face in database.faces() {
+            let name = normalized(&face.post_script_name);
+            compact_postscript
+                .entry(name.replace('-', ""))
+                .or_default()
+                .insert(face.post_script_name.clone());
+            installed_names.insert(name);
+            installed_names.extend(face.families.iter().map(|(family, _)| normalized(family)));
+        }
+        Self {
+            paths: paths.to_vec(),
+            installed_names,
+            compact_postscript,
+        }
+    }
+
+    fn present(&self, name: &str) -> bool {
+        let target = normalized(name);
+        self.installed_names.contains(&target)
+            || self
+                .compact_postscript
+                .get(&target.replace('-', ""))
+                .is_some_and(|matches| matches.len() == 1)
+    }
+
+    pub fn prepare(&self, doc_info: &DocInfo) -> Result<NativeWebfontSupply, String> {
+        prepare_with_inventory(doc_info, self)
+    }
+}
+
 /// 출력 시작 전 실행한다. 문서 글꼴 프로그램이 있으면 외부 공급을 건너뛴다.
 pub fn prepare(doc_info: &DocInfo, paths: &[PathBuf]) -> Result<NativeWebfontSupply, String> {
-    let registry: serde_json::Value = serde_json::from_str(REGISTRY).map_err(|e| e.to_string())?;
+    NativeWebfontInventory::new(paths).prepare(doc_info)
+}
+
+fn prepare_with_inventory(
+    doc_info: &DocInfo,
+    inventory: &NativeWebfontInventory,
+) -> Result<NativeWebfontSupply, String> {
+    static PARSED_REGISTRY: std::sync::OnceLock<Result<serde_json::Value, serde_json::Error>> =
+        std::sync::OnceLock::new();
+    let registry = PARSED_REGISTRY
+        .get_or_init(|| serde_json::from_str(REGISTRY))
+        .as_ref()
+        .map_err(|error| error.to_string())?;
     let rules = registry["rules"]
         .as_array()
         .ok_or("글꼴 원장이 올바르지 않습니다")?;
-    let mut database = usvg::fontdb::Database::new();
-    for path in super::font_paths::search_dirs(paths) {
-        if path.is_dir() {
-            database.load_fonts_dir(path);
-        } else if path.is_file() {
-            let _ = database.load_font_file(path);
-        }
-    }
-    super::font_paths::retain_fontdb_family_aliases(&mut database);
-    let present = |name: &str| {
-        let target = normalized(name);
-        if database.faces().any(|face| {
-            normalized(&face.post_script_name) == target
-                || face
-                    .families
-                    .iter()
-                    .any(|(family, _)| normalized(family) == target)
-        }) {
-            return true;
-        }
-        // PostScript 하이픈 차이는 단일 실제 face로 확인되는 경우에만 허용한다.
-        let compact = target.replace('-', "");
-        let matches: BTreeSet<_> = database
-            .faces()
-            .filter(|face| normalized(&face.post_script_name).replace('-', "") == compact)
-            .map(|face| face.post_script_name.clone())
-            .collect();
-        matches.len() == 1
-    };
+    let present = |name: &str| inventory.present(name);
     let embedded: BTreeSet<_> = doc_info
         .font_faces
         .iter()
@@ -424,18 +447,21 @@ pub fn prepare(doc_info: &DocInfo, paths: &[PathBuf]) -> Result<NativeWebfontSup
         .filter(|face| face.is_embedded)
         .map(|face| normalized(&face.name))
         .collect();
-    let mut grouped = BTreeMap::<String, (Vec<String>, Vec<String>)>::new();
+    let mut grouped =
+        BTreeMap::<String, (Vec<String>, Vec<String>, Vec<String>, Vec<String>)>::new();
     for request in FontEnvironment::document_requests(doc_info) {
         let entry = grouped.entry(request.source).or_default();
         entry.0.extend(request.primary);
         entry.1.extend(request.substitute);
+        entry.2.extend(request.hancom_missing_default);
+        entry.3.extend(request.display_aliases);
     }
     let cache = cache_dir().ok();
     let mut result = NativeWebfontSupply::default();
     let mut original_programs = BTreeSet::new();
     let mut priority_paths = Vec::new();
     let mut face_paths = BTreeMap::<String, PathBuf>::new();
-    for (source, (primary, substitute)) in grouped {
+    for (source, (primary, substitute, hancom_default, display_aliases)) in grouped {
         if embedded.contains(&normalized(&source)) || primary.iter().any(|face| present(face)) {
             continue;
         }
@@ -461,16 +487,47 @@ pub fn prepare(doc_info: &DocInfo, paths: &[PathBuf]) -> Result<NativeWebfontSup
             }
             continue;
         }
+        // 공급 원장에 없는 TTF 원본은 한컴이 표시에 쓰는 기본 대체(한컴바탕)가 실제로
+        // 있으면 그 face로 그린다. 서체 분류와 무관한 일반 Noto 치환보다 앞선다.
+        // 일반 Noto 공급과 같은 표시 치환이며, 선언 이름으로 치환해 문서 대체 필드가
+        // 선택한 같은 프로그램의 TrueType 전진 소유를 원본 측정에 넘기지 않는다.
+        let hancom_face = hancom_default.iter().find(|face| present(face));
+        if let (true, Some(face)) = (generic, hancom_face) {
+            result.unavailable.push(source.clone());
+            result.mappings.insert(source, face.clone());
+            continue;
+        }
         let url = if generic {
             // 원 프로그램의 공급과 일반 문자 대체는 구분한다. 문서가 선언한
             // 설치 대체 글꼴은 유지하고, 그것도 없을 때 공개 Noto를 사용한다.
             result.unavailable.push(source.clone());
-            if present("NotoSansKR-Regular") {
-                result.generic_fallbacks.push(source.clone());
-                result.mappings.insert(source, "NotoSansKR-Regular".into());
+            // [#886] 렌더러가 원 프로그램 부재 시의 표시 대체로 선언한 설치 face
+            // (요청의 `display_aliases`, 예: #6171 한양견고딕 → HY견고딕)가 있으면 공개
+            // Noto로 치환하지 않는다. SVG/Canvas(fresh WASM)·Skia는 같은 사슬로 그 face를
+            // 고르는데, 여기서 Noto로 바꾸면 Native만 가는 Regular 고딕으로 그려졌다.
+            // 원 프로그램이 없다는 진단(unavailable)은 그대로 남긴다.
+            // 한컴 기본 대체(위 분기, edwardkim/rhwp#9208)가 적용되는 원본은 공통 환경이
+            // 그 face로 치환하므로 이 분기에 오지 않는다.
+            if display_aliases.iter().any(|face| present(face)) {
                 continue;
             }
-            GENERIC_WEBFONT
+            let (local_faces, public_font): (&[&str], _) =
+                if super::font_fallback::generic_fallback(&source).ends_with(",serif") {
+                    // The pinned WOFF2's PostScript name differs from its file name.
+                    // Linux fonts-noto-cjk ships the second name in this list.
+                    (
+                        &["NotoSerifKRExtraLight-Regular", "NotoSerifCJKkr-Regular"],
+                        GENERIC_SERIF_WEBFONT,
+                    )
+                } else {
+                    (&["NotoSansKR-Regular"], GENERIC_SANS_WEBFONT)
+                };
+            if let Some(face) = local_faces.iter().find(|face| present(face)) {
+                result.generic_fallbacks.push(source.clone());
+                result.mappings.insert(source, (*face).into());
+                continue;
+            }
+            public_font
         } else {
             rule.and_then(|rule| rule["supply"]["sourceUrl"].as_str())
                 .ok_or("등록된 공개 글꼴의 공급 주소가 없습니다")?
@@ -625,7 +682,12 @@ pub fn prepare(doc_info: &DocInfo, paths: &[PathBuf]) -> Result<NativeWebfontSup
     // Skia 경로 적재와 같은 파일 선택 규칙으로 판정한다. 받아들이지 않는
     // 프로그램을 layout에만 넘겨 실제 paint도 공급됐다고 오인하지 않는다.
     // 렌더러는 호출자 경로 뒤에 이 공급 경로를 붙여 읽는다(#8597).
-    let loader_paths: Vec<PathBuf> = paths.iter().chain(&result.paths).cloned().collect();
+    let loader_paths: Vec<PathBuf> = inventory
+        .paths
+        .iter()
+        .chain(&result.paths)
+        .cloned()
+        .collect();
     let scan = super::font_paths::scan_native_custom_font_files(
         &super::font_paths::custom_font_dirs(&loader_paths),
     );
@@ -702,4 +764,30 @@ pub fn prepare(doc_info: &DocInfo, paths: &[PathBuf]) -> Result<NativeWebfontSup
     result.unavailable.sort();
     result.unavailable.dedup();
     Ok(result)
+}
+
+/// 공개 글꼴 공급 주소에서 원본을 받는다. 리다이렉트 없이 15초, [`MAX_FONT_BYTES`]까지만 읽는다.
+#[cfg(feature = "native-webfont-download")]
+fn download_font(url: &str) -> Result<Vec<u8>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut response = agent
+        .get(url)
+        .call()
+        .map_err(|e| format!("글꼴 다운로드 실패: {e}"))?;
+    response
+        .body_mut()
+        .with_config()
+        .limit(MAX_FONT_BYTES as u64)
+        .read_to_vec()
+        .map_err(|e| format!("글꼴 읽기 실패: {e}"))
+}
+
+/// `native-webfont-download` 없이 빌드하면 네트워크 연결을 열지 않는다. 검증된 캐시만 쓸 수 있다.
+#[cfg(not(feature = "native-webfont-download"))]
+fn download_font(_url: &str) -> Result<Vec<u8>, String> {
+    Err("글꼴 내려받기를 넣지 않은 빌드이며 검증된 캐시가 없습니다".into())
 }

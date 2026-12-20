@@ -376,26 +376,27 @@ pub(crate) fn parse_char_shape_mods(json: &str) -> crate::model::style::CharShap
         mods.underline_type = Some(match v.as_str() {
             "Bottom" => UnderlineType::Bottom,
             "Top" => UnderlineType::Top,
+            "Center" => UnderlineType::Center,
             _ => UnderlineType::None,
         });
     }
     if let Some(v) = json_color(json, "underlineColor") {
         mods.underline_color = Some(v);
     }
-    if let Some(v) = json_i32(json, "outlineType") {
-        mods.outline_type = Some(v as u8);
+    if let Some(v) = json_u8(json, "outlineType") {
+        mods.outline_type = Some(v);
     }
-    if let Some(v) = json_i32(json, "shadowType") {
-        mods.shadow_type = Some(v as u8);
+    if let Some(v) = json_u8(json, "shadowType") {
+        mods.shadow_type = Some(v);
     }
     if let Some(v) = json_color(json, "shadowColor") {
         mods.shadow_color = Some(v);
     }
-    if let Some(v) = json_i32(json, "shadowOffsetX") {
-        mods.shadow_offset_x = Some(v as i8);
+    if let Some(v) = json_i8(json, "shadowOffsetX") {
+        mods.shadow_offset_x = Some(v);
     }
-    if let Some(v) = json_i32(json, "shadowOffsetY") {
-        mods.shadow_offset_y = Some(v as i8);
+    if let Some(v) = json_i8(json, "shadowOffsetY") {
+        mods.shadow_offset_y = Some(v);
     }
     if let Some(v) = json_color(json, "strikeColor") {
         mods.strike_color = Some(v);
@@ -413,14 +414,14 @@ pub(crate) fn parse_char_shape_mods(json: &str) -> crate::model::style::CharShap
         mods.engrave = Some(v);
     }
     // 강조점/밑줄모양/취소선모양/커닝
-    if let Some(v) = json_i32(json, "emphasisDot") {
-        mods.emphasis_dot = Some(v as u8);
+    if let Some(v) = json_u8(json, "emphasisDot") {
+        mods.emphasis_dot = Some(v);
     }
-    if let Some(v) = json_i32(json, "underlineShape") {
-        mods.underline_shape = Some(v as u8);
+    if let Some(v) = json_u8(json, "underlineShape") {
+        mods.underline_shape = Some(v);
     }
-    if let Some(v) = json_i32(json, "strikeShape") {
-        mods.strike_shape = Some(v as u8);
+    if let Some(v) = json_u8(json, "strikeShape") {
+        mods.strike_shape = Some(v);
     }
     if let Some(v) = json_bool(json, "kerning") {
         mods.kerning = Some(v);
@@ -428,6 +429,11 @@ pub(crate) fn parse_char_shape_mods(json: &str) -> crate::model::style::CharShap
     // 언어별 배열
     if let Some(arr) = json_u16_array(json, "fontIds") {
         mods.font_ids = Some(arr);
+    }
+    if json.contains("\"fontSlotIds\"") {
+        mods.font_slot_ids = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|value| serde_json::from_value(value.get("fontSlotIds")?.clone()).ok());
     }
     if let Some(arr) = json_u8_array(json, "ratios") {
         mods.ratios = Some(arr);
@@ -668,11 +674,11 @@ pub(crate) fn parse_para_shape_mods(json: &str) -> crate::model::style::ParaShap
             _ => HeadType::None,
         });
     }
-    if let Some(v) = json_i32(json, "paraLevel") {
-        mods.para_level = Some(v as u8);
+    if let Some(v) = json_u8(json, "paraLevel") {
+        mods.para_level = Some(v);
     }
-    if let Some(v) = json_i32(json, "numberingId") {
-        mods.numbering_id = Some(v as u16);
+    if let Some(v) = json_u16(json, "numberingId") {
+        mods.numbering_id = Some(v);
     }
     if let Some(v) = json_bool(json, "widowOrphan") {
         mods.widow_orphan = Some(v);
@@ -698,14 +704,14 @@ pub(crate) fn parse_para_shape_mods(json: &str) -> crate::model::style::ParaShap
     if let Some(v) = json_bool(json, "autoSpaceKrNum") {
         mods.auto_space_kr_num = Some(v);
     }
-    if let Some(v) = json_i32(json, "verticalAlign") {
-        mods.vertical_align = Some(v as u8);
+    if let Some(v) = json_u8(json, "verticalAlign") {
+        mods.vertical_align = Some(v);
     }
-    if let Some(v) = json_i32(json, "englishBreakUnit") {
-        mods.english_break_unit = Some(v as u8);
+    if let Some(v) = json_u8(json, "englishBreakUnit") {
+        mods.english_break_unit = Some(v);
     }
-    if let Some(v) = json_i32(json, "koreanBreakUnit") {
-        mods.korean_break_unit = Some(v as u8);
+    if let Some(v) = json_u8(json, "koreanBreakUnit") {
+        mods.korean_break_unit = Some(v);
     }
     if let Some(v) = json_bool(json, "borderConnect") {
         mods.border_connect = Some(v);
@@ -767,8 +773,8 @@ pub(crate) fn parse_tab_stops_json(json: &str) -> Option<Vec<crate::model::style
             if let Some(obj_end) = obj_rest.find('}') {
                 let obj = &obj_rest[..=obj_end];
                 let position = json_i32(obj, "position").unwrap_or(0) as u32;
-                let tab_type = json_i32(obj, "type").unwrap_or(0) as u8;
-                let fill_type = json_i32(obj, "fill").unwrap_or(0) as u8;
+                let tab_type = json_u8(obj, "type").unwrap_or(0);
+                let fill_type = json_u8(obj, "fill").unwrap_or(0);
                 tabs.push(TabItem {
                     position,
                     tab_type,
@@ -822,23 +828,51 @@ pub(crate) fn json_bool(json: &str, key: &str) -> Option<bool> {
     }
 }
 
+/// JSON 숫자 글자열의 정수 값. 소수부는 버린다.
+///
+/// 지수 표기(`1e3`, `1e-7`)는 정수부만 읽으면 다른 값이 된다(1e3 → 1, 1e-7 → 1). 표준 JSON
+/// 숫자이고 JavaScript 의 `JSON.stringify` 도 아주 작은 값과 큰 값을 이렇게 쓴다. `T` 에 담지
+/// 못하는 값은 잘라 담지 않고 읽지 못한 값으로 다룬다.
+fn leading_json_integer<T: std::str::FromStr + TryFrom<i64>>(
+    rest: &str,
+    is_digit: fn(char) -> bool,
+) -> Option<T> {
+    let rest = rest.trim_start();
+    let token = json_number_token(rest);
+    if token.contains(['e', 'E']) {
+        let value = token.parse::<f64>().ok()?.trunc();
+        // f64 → i64 변환은 범위를 벗어나면 끝값이 되므로 먼저 거른다.
+        if value.abs() > u32::MAX as f64 {
+            return None;
+        }
+        return T::try_from(value as i64).ok();
+    }
+    let end = rest.find(|c: char| !is_digit(c)).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// 앞에서부터 JSON 숫자에 쓰이는 글자가 이어지는 구간.
+fn json_number_token(rest: &str) -> &str {
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
 /// 간단한 JSON i32 파싱
 pub(crate) fn json_i32(json: &str, key: &str) -> Option<i32> {
     let compacted = compact_json(json);
     let json: &str = &compacted;
     let pattern = format!("\"{}\":", key);
     let pos = json.find(&pattern)?;
-    let rest = &json[pos + pattern.len()..];
-    let rest = rest.trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '-')
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    leading_json_integer(&json[pos + pattern.len()..], |c| {
+        c.is_ascii_digit() || c == '-'
+    })
 }
 
-/// 간단한 JSON u16 파싱
+/// 간단한 JSON u16 파싱. 범위를 벗어난 값은 잘라 담지 않고 `None` 이다.
 pub(crate) fn json_u16(json: &str, key: &str) -> Option<u16> {
-    json_i32(json, key).map(|v| v as u16)
+    json_i32(json, key).and_then(|v| u16::try_from(v).ok())
 }
 
 /// 간단한 JSON 문자열 파싱 (이스케이프 시퀀스 디코딩 지원)
@@ -896,22 +930,22 @@ pub(crate) fn json_u32(json: &str, key: &str) -> Option<u32> {
     let json: &str = &compacted;
     let pattern = format!("\"{}\":", key);
     let pos = json.find(&pattern)?;
-    let rest = &json[pos + pattern.len()..];
-    let rest = rest.trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
+    leading_json_integer(&json[pos + pattern.len()..], |c| c.is_ascii_digit())
 }
 
-/// 간단한 JSON u8 파싱
+/// 간단한 JSON u8 파싱. 범위를 벗어난 값은 잘라 담지 않고 `None` 이다.
 pub(crate) fn json_u8(json: &str, key: &str) -> Option<u8> {
-    json_u32(json, key).map(|v| v as u8)
+    json_u32(json, key).and_then(|v| u8::try_from(v).ok())
 }
 
-/// 간단한 JSON i16 파싱
+/// 간단한 JSON i8 파싱. 범위를 벗어난 값은 잘라 담지 않고 `None` 이다.
+pub(crate) fn json_i8(json: &str, key: &str) -> Option<i8> {
+    json_i32(json, key).and_then(|v| i8::try_from(v).ok())
+}
+
+/// 간단한 JSON i16 파싱. 범위를 벗어난 값은 잘라 담지 않고 `None` 이다.
 pub(crate) fn json_i16(json: &str, key: &str) -> Option<i16> {
-    json_i32(json, key).map(|v| v as i16)
+    json_i32(json, key).and_then(|v| i16::try_from(v).ok())
 }
 
 /// 간단한 JSON f64 파싱
@@ -920,13 +954,10 @@ pub(crate) fn json_f64(json: &str, key: &str) -> Option<f64> {
     let json: &str = &compacted;
     let pattern = format!("\"{}\":", key);
     let pos = json.find(&pattern)?;
-    let rest = &json[pos + pattern.len()..];
-    let num_str: String = rest
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
-        .collect();
-    num_str.parse::<f64>().ok()
+    json_number_token(json[pos + pattern.len()..].trim_start())
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 
 /// JSON 필수 필드 usize 파싱 (없으면 에러)
@@ -1109,6 +1140,74 @@ pub(crate) fn fill_json_values(
         ),
     }
 }
+
+/// 그림 채우기의 세부 값 JSON 조각(`,"image…"`). 도형 속성 조회가 쓴다.
+pub(crate) fn image_fill_json(image: &crate::model::style::ImageFill) -> String {
+    let (bright, contrast) = image.display_brightness_contrast();
+    // HWPX TOTAL(크기에 맞추어)은 HWP의 크기에 맞추어와 같은 항목으로 알린다.
+    let fill_mode = match image.fill_mode {
+        crate::model::style::ImageFillMode::Total => crate::model::style::ImageFillMode::FitToSize,
+        mode => mode,
+    };
+    format!(
+        ",\"imageBinDataId\":{},\"imageFillMode\":\"{}\",\"imageEffect\":{},\"imageBrightness\":{},\"imageContrast\":{}",
+        image.bin_data_id,
+        IMAGE_FILL_MODES
+            .iter()
+            .find(|(_, mode)| *mode == fill_mode)
+            .map_or("tileAll", |(name, _)| name),
+        image.effect,
+        bright,
+        contrast,
+    )
+}
+
+/// [`image_fill_json`]의 값으로 그림 채우기를 만든다. `imageBinDataId`가 1 이상일 때만 만든다.
+pub(crate) fn image_fill_from_json(json: &str) -> Option<crate::model::style::ImageFill> {
+    let id = json_u32(json, "imageBinDataId").filter(|id| (1..=u16::MAX as u32).contains(id))?;
+    let fill_mode = json_str(json, "imageFillMode")
+        .and_then(|name| {
+            IMAGE_FILL_MODES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, mode)| *mode)
+        })
+        .unwrap_or_default();
+    let byte = |key: &str| json_i32(json, key).unwrap_or(0).clamp(-100, 100) as i8;
+    // 이진 FILL_INFO 순서: 첫 바이트가 화면 대비, 둘째가 화면 밝기다.
+    Some(crate::model::style::ImageFill {
+        fill_mode,
+        brightness: byte("imageContrast"),
+        contrast: byte("imageBrightness"),
+        effect: json_i32(json, "imageEffect").unwrap_or(0).clamp(0, 3) as u8,
+        bin_data_id: id as u16,
+    })
+}
+
+/// 그림 채우기 유형 이름(채우기 JSON)과 모델 값.
+pub(crate) const IMAGE_FILL_MODES: [(&str, crate::model::style::ImageFillMode); 18] = {
+    use crate::model::style::ImageFillMode as M;
+    [
+        ("tileAll", M::TileAll),
+        ("tileHorzTop", M::TileHorzTop),
+        ("tileHorzBottom", M::TileHorzBottom),
+        ("tileVertLeft", M::TileVertLeft),
+        ("tileVertRight", M::TileVertRight),
+        ("fitToSize", M::FitToSize),
+        ("zoom", M::Zoom),
+        ("total", M::Total),
+        ("center", M::Center),
+        ("centerTop", M::CenterTop),
+        ("centerBottom", M::CenterBottom),
+        ("leftCenter", M::LeftCenter),
+        ("leftTop", M::LeftTop),
+        ("leftBottom", M::LeftBottom),
+        ("rightCenter", M::RightCenter),
+        ("rightTop", M::RightTop),
+        ("rightBottom", M::RightBottom),
+        ("none", M::None),
+    ]
+};
 
 // === HTML 파싱 유틸리티 함수 ===
 

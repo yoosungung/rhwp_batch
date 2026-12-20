@@ -3,20 +3,19 @@
 //! 원본 PNG의 straight RGB를 보존한다. 색·마스크는 각각 장치 표본을 낸 뒤
 //! 합성하므로, backend의 PNG 디코딩으로 투명 픽셀 아래 색을 먼저 잃지 않는다.
 
-#[path = "print_alpha_core.rs"]
-mod core;
-use core::{bayer_rank, print_color};
-
 use std::io::Cursor;
 
-use super::{memoized, print_codec, print_tone, Conversion};
+use super::{
+    memoized,
+    print_alpha_core::{bayer_rank, print_color},
+    print_codec, print_tone, Conversion,
+};
 use crate::model::image::ImageEffect;
 use crate::paint::{ResolvedImageKind, ResolvedImagePayload};
 use crate::renderer::render_tree::ImageNode;
 
-pub(super) fn eligible(image: &ImageNode) -> bool {
-    image.hancom2024_print_bitmap
-        && image.effect == ImageEffect::RealPic
+pub(super) fn eligible_picture(image: &ImageNode) -> bool {
+    image.effect == ImageEffect::RealPic
         && image.brightness == 0
         && image.contrast == 0
         && image.opacity == 1.0
@@ -33,6 +32,42 @@ pub(super) fn eligible(image: &ImageNode) -> bool {
         && image.data.as_deref().is_some_and(|data| {
             data.starts_with(b"\x89PNG\r\n\x1a\n") && !super::png_sampling::pdf_source(data)
         })
+}
+
+pub(super) fn eligible(image: &ImageNode) -> bool {
+    image.hancom2024_print_bitmap && eligible_picture(image)
+}
+
+/// The 2024 Print driver sends a one-pixel translucent PNG at the first
+/// integer source-pixel grid point inside its original clip. Keep the actual
+/// image box for editing and apply this transfer only in the print layer.
+pub(crate) fn single_pixel_transfer_frame(
+    image: &ImageNode,
+    device: crate::renderer::print_raster::PrintRasterFrame,
+    dpi: f64,
+) -> Option<crate::renderer::render_tree::BoundingBox> {
+    if !eligible(image) || image.content_inset.is_some() || image.source_rect.is_some() {
+        return None;
+    }
+    let data = image.data.as_deref()?;
+    let header = super::canvaskit_encoded_image_header(data)?;
+    if header.width != 1 || header.height != 1 || !super::print_transparent_png(image) {
+        return None;
+    }
+    let source =
+        super::decode_image_with_format_limited(data, image::ImageFormat::Png)?.into_rgba8();
+    if !(1..255).contains(&source.get_pixel(0, 0)[3]) {
+        return None;
+    }
+    let [pw, ph, left, top, width, height, _, _] = device.values();
+    let sx = (pw / 100.0 + 1e-9).floor() / (pw / 12.0).round() * dpi / 72.0;
+    let sy = (ph / 100.0 + 1e-9).floor() / (ph / 12.0).round() * dpi / 72.0;
+    Some(crate::renderer::render_tree::BoundingBox::new(
+        (left / width).ceil() * width * sx,
+        (top / height).ceil() * height * sy,
+        width * sx,
+        height * sy,
+    ))
 }
 
 pub(super) fn payload(image: &ImageNode, width_points: f64) -> Option<ResolvedImagePayload> {
@@ -66,16 +101,6 @@ pub(super) fn payload(image: &ImageNode, width_points: f64) -> Option<ResolvedIm
     })
 }
 
-/// 색과 coverage를 따로 표본화하는 공통 payload를 생성한다.
-/// 복원한 straight RGB와 원본 PArgb의 색 전달 계약은 호출자가 구분한다.
-pub(super) fn encode_planes(
-    rgba: image::RgbaImage,
-    quality: u8,
-    color: impl Fn(u8, u8) -> u8,
-) -> Option<Vec<u8>> {
-    encode_planes_with_palette(rgba, quality, true, color)
-}
-
 /// PNG의 부드러운 가장자리 Print는 무손실 RGB 평면과 1bit 마스크를 따로 보낸다.
 /// 색은 효과 전 원 alpha의 전달색이며, 새 coverage로 다시 premultiply하지 않는다.
 pub(super) fn encode_effect_planes(
@@ -104,10 +129,11 @@ pub(super) fn encode_effect_planes(
     Some(bytes)
 }
 
-pub(super) fn encode_planes_with_palette(
+/// 색과 coverage를 따로 표본화하는 공통 RGB555 payload를 생성한다.
+/// 복원한 straight RGB와 원본 PArgb의 색 전달 계약은 호출자가 구분한다.
+pub(super) fn encode_planes(
     mut rgba: image::RgbaImage,
     quality: u8,
-    quantize: bool,
     color: impl Fn(u8, u8) -> u8,
 ) -> Option<Vec<u8>> {
     let (width, height) = rgba.dimensions();
@@ -121,9 +147,7 @@ pub(super) fn encode_planes_with_palette(
         }
         pixel[3] = 255;
     }
-    if quantize {
-        super::print_rgb555::quantize(rgba.as_mut(), width, height)?;
-    }
+    super::print_rgb555::quantize(rgba.as_mut(), width, height)?;
     let jpeg = print_codec::encode_rgb(image::DynamicImage::ImageRgba8(rgba).to_rgb8(), quality)?;
     let pixels = print_tone::decode_jpeg_fill_rgb(&jpeg)?.into_raw();
     let mut combined = Vec::with_capacity(mask.len() * 4);

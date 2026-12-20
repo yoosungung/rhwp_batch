@@ -30,6 +30,13 @@ const MINIMUM_USABLE_INTERVAL_HWP: i32 = 1_440;
 ///
 pub(crate) const COLUMN_WIDTH_QUANTUM_HWP: i32 = 4;
 
+/// The inline extent the column solver hands the paragraph builder: the column
+/// width truncated to [`COLUMN_WIDTH_QUANTUM_HWP`]. Paragraph boxes and lanes
+/// derived from object geometry share this one extent.
+pub(crate) fn solver_column_width_hwp(column_width_hwp: i32) -> i32 {
+    snap_base_right(column_width_hwp, COLUMN_WIDTH_QUANTUM_HWP)
+}
+
 /// Snap a base edge down to `pitch`.
 ///
 /// `pitch <= 0` is the identity, which is what §2.5's gated arm produces.
@@ -122,10 +129,8 @@ impl ParagraphBox {
         // in the column solver, distinct from the paragraph's optional character
         // grid. Snapping the post-margin edges would incorrectly turn
         // 850..37418 into 852..37416 (#1440).
-        let column_width_hwp = snap_base_right(
-            crate::renderer::px_to_hwpunit(column_width_px, dpi),
-            COLUMN_WIDTH_QUANTUM_HWP,
-        );
+        let column_width_hwp =
+            solver_column_width_hwp(crate::renderer::px_to_hwpunit(column_width_px, dpi));
         let margin_left_hwp = crate::renderer::px_to_hwpunit(margin_left_px, dpi);
         let margin_right_hwp = crate::renderer::px_to_hwpunit(margin_right_px, dpi);
         Self::column(margin_left_hwp..column_width_hwp.saturating_sub(margin_right_hwp))
@@ -300,6 +305,11 @@ impl ParagraphBox {
             .with_derivable_origin(matches!(head_type, HeadType::None | HeadType::Outline))
     }
 
+    /// 원점을 발행할 수 없는 목록의 폭만으로 원점까지 인증하지 않는다.
+    pub(crate) fn origin_is_derivable(&self) -> bool {
+        self.origin_is_derivable
+    }
+
     /// The box after the geometry pitch — the single source for both the
     /// published record and the carved frame.
     pub(crate) fn effective(&self) -> Range<i32> {
@@ -356,6 +366,7 @@ impl ParagraphBox {
         // [#7408] `effective()` 가 원점을 접었으면 그 사실을 프레임이 알아야 한다.
         // 모르면 저장 행의 **참 원점**을 접힌 0 과 그대로 견주어 반드시 어긋난다.
         frame.origin_is_authoritative = self.origin_is_derivable;
+        frame.line_wrap_squeeze = self.line_wrap_squeeze;
         frame
     }
 
@@ -484,6 +495,7 @@ pub(crate) struct LayoutFrame {
     pub(crate) minimum_width: i32,
     /// 저장 HWPX의 KoPub 양쪽 정렬 줄은 공백을 글꼴 전진폭까지 줄일 수 있다.
     pub(crate) kopub_justified_space: bool,
+    pub(crate) line_wrap_squeeze: bool,
     /// [#7408] horizontal.start가 이 문단의 실제 원점인지 나타낸다.
     /// ParagraphBox가 목록 문단 원점을 보류하면 effective()는 0..width로 접지만,
     /// 저장 LineSeg는 실제 column_start를 유지한다. 같은 폭을 원점 차이로 기각하면
@@ -495,7 +507,7 @@ pub(crate) struct LayoutFrame {
     /// [`ParagraphBox::content_width_px`]가 내용 폭을 4 HWPUNIT 격자로 내린다(#7412).
     rows: Vec<PhysicalRow>,
 }
-crate::storage::clone_fields!(LayoutFrame, {horizontal, top, exclusions, current_intervals, next_geometry_event, minimum_width, kopub_justified_space, origin_is_authoritative, rows});
+crate::storage::clone_fields!(LayoutFrame, {horizontal, top, exclusions, current_intervals, next_geometry_event, minimum_width, kopub_justified_space, line_wrap_squeeze, origin_is_authoritative, rows});
 
 /// Snapshot for operations that only carve geometry and append physical rows.
 /// Previously committed rows and immutable frame geometry remain in the frame.
@@ -518,6 +530,7 @@ impl LayoutFrame {
             next_geometry_event: None,
             minimum_width: MINIMUM_USABLE_INTERVAL_HWP,
             kopub_justified_space: false,
+            line_wrap_squeeze: false,
             origin_is_authoritative: true,
             rows: Vec::new(),
         }
@@ -975,10 +988,21 @@ impl LayoutFrame {
 
         metrics.vertical_pos = self.top;
         let row_index = self.rows.len();
+        // 새로 만든 글자 줄은 테두리를 포함한 점유 끝에서 전진한다.
+        // 기존 저장 줄의 원점·간격은 저장된 물리 상자가 소유한다.
+        let occupied_height = if metrics.text_height > metrics.line_height
+            && segments
+                .iter()
+                .all(|s| s.source_tag & LineSeg::TAG_IMPLEMENTATION_PROPERTY != 0)
+        {
+            metrics.text_height
+        } else {
+            metrics.line_height
+        };
         storage.push(&mut self.rows, PhysicalRow { metrics, segments })?;
         self.top = self
             .top
-            .saturating_add(metrics.line_height)
+            .saturating_add(occupied_height)
             .saturating_add(metrics.line_spacing);
         // A carved interval belongs only to the row just committed. Requiring
         // a new carve prevents a caller from advancing this frame twice with
@@ -1192,6 +1216,7 @@ mod tests {
             next_geometry_event: None,
             minimum_width: 1,
             kopub_justified_space: false,
+            line_wrap_squeeze: false,
             origin_is_authoritative: true,
             rows: Vec::new(),
         }

@@ -22,6 +22,7 @@ pub(in crate::renderer::typeset) struct TableContinuationCursor {
     /// 않을 수 있고, 빈 꼬리 조각은 내용을 전부 소비한 뒤에도 공간을 남긴다.
     /// 내용 소유는 `start_cut`, 행 상자의 점유는 이 값으로 각각 보존한다.
     pub(in crate::renderer::typeset) start_row_height_override: Option<f64>,
+    pub(in crate::renderer::typeset) remaining_child_row: Option<(usize, f64)>,
     pub(in crate::renderer::typeset) is_continuation: bool,
     pub(in crate::renderer::typeset) fragments_emitted: usize,
     /// fragment queue에서 이미 page에 등록한 표 각주 수.
@@ -45,6 +46,9 @@ pub(in crate::renderer::typeset) struct TableContinuationCursor {
     /// 다음 조각의 scan 과 paint 가 같은 행 높이 덜기(`straddle_page_band_relief`)를 쓴다.
     pub(in crate::renderer::typeset) straddle_page_bands:
         Vec<crate::renderer::pagination::StraddleCellCarry>,
+    /// 앞 조각이 쪽 프레임에서 줄인 중첩 표 끝 행. 다음 조각의 병합 칸이 이어받는다.
+    pub(in crate::renderer::typeset) nested_row_trims:
+        Vec<crate::renderer::pagination::NestedRowTrim>,
     /// Complete row boxes actually accepted in preceding stored fragments.
     /// Repeated headers and content cuts are separate owners.
     pub(in crate::renderer::typeset) accepted_row_boxes: Vec<Option<f64>>,
@@ -54,6 +58,10 @@ pub(in crate::renderer::typeset) struct TableContinuationCursor {
     /// 원본 쪽 재시작 컷이 실제 수용한 미완료 행 상자. 내용 컷과 별도로
     /// 보존하고 같은 행의 뒤 상자가 수용되면 완료 행 장부에 합산한다.
     pub(in crate::renderer::typeset) stored_restart_row_box: Option<(usize, f64)>,
+    /// 원본 쪽 프레임을 닫은 조각만으로 이어 온 미완료 일반 행의 상자 합 `(행, px)`.
+    /// 한/글은 쪽을 넘는 행의 칸 높이를 조각 상자의 합으로 저장하므로, 이 합을 선언
+    /// 높이에서 뺀 값이 마지막 조각의 상자다. 인증이 끊긴 행은 None 이다.
+    pub(in crate::renderer::typeset) stored_body_frame_row_box: Option<(usize, f64)>,
     /// 저장 쪽 재시작 컷에서 걸침 칸의 몫으로 쪽 끝 띠까지 수용한 끝 행 상자 `(행, px)`.
     /// 다음 조각의 행 계획이 이 상자와 남은 내용을 그 행의 물리 상자로 쓴다.
     pub(in crate::renderer::typeset) stored_reset_band_row_box: Option<(usize, f64)>,
@@ -129,6 +137,7 @@ impl TableContinuationCursor {
         self.start_cut_is_block = false;
         self.start_row_height_override = None;
         self.straddle_page_bands.clear();
+        self.nested_row_trims.clear();
         self.stored_block_frame = None;
         self.pending_row_box = None;
         if emitted_fragment {
@@ -155,6 +164,10 @@ pub(in crate::renderer::typeset) struct BlockTableContinuationPreparedState {
     /// 저장 첫 조각이 비가시 공간만 소비할 때의 공통 행 프레임.
     pub(in crate::renderer::typeset) empty_opening_row_frame:
         Option<crate::renderer::float_placement::StoredEmptyOpeningRowFrame>,
+    /// 새 쪽에서 온전히 수용할 그림·캡션의 원본 물리 행.
+    pub(in crate::renderer::typeset) relocated_picture_caption_rows: Option<[f64; 2]>,
+    /// 실제 이월한 그림 뒤 문단의 (저장 줄 상단, 문단 위 간격 전 흐름 원점).
+    pub(in crate::renderer::typeset) relocated_picture_successor: Option<(f64, f64)>,
     pub(in crate::renderer::typeset) row_count: usize,
     pub(in crate::renderer::typeset) cell_spacing: f64,
     pub(in crate::renderer::typeset) can_intra_split: bool,
@@ -197,8 +210,10 @@ pub(in crate::renderer::typeset) struct BlockTableContinuationPreparedState {
     /// Paint와 공유하는 저장 첫 조각 원점(단 위쪽 기준).
     pub(in crate::renderer::typeset) first_fragment_saved_offset: Option<f64>,
     pub(in crate::renderer::typeset) source_text_first_frame_height: Option<f64>,
-    pub(in crate::renderer::typeset) source_single_cell_row_frames:
-        Option<crate::renderer::float_placement::StoredSingleCellRowFrames>,
+    /// 닫힌 앞 표 뒤에서 원본에 선언된 첫 조각의 물리 높이.
+    pub(in crate::renderer::typeset) source_closed_predecessor_opening_height: Option<f64>,
+    pub(in crate::renderer::typeset) source_row_frames:
+        Option<crate::renderer::float_placement::StoredRowFrames>,
     /// Both stored fragment heights independently prove this whole-row boundary.
     pub(in crate::renderer::typeset) source_cellbreak_row_end: Option<usize>,
     /// [#7095] 표 host 다음 문단 첫 줄의 저장 vpos(HU)와 그 문단의 문단 위 간격(px).

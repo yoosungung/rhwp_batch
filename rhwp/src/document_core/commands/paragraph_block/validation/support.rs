@@ -4,7 +4,7 @@ use super::{
 };
 use crate::document_core::commands::paragraph_block::RepeatParagraphBlockRequest;
 use crate::model::{
-    control::{Control, Field, FieldType, Parameter},
+    control::{AutoNumberType, Control, Field, FieldType, Parameter},
     image::Picture,
     paragraph::{ColumnBreakType, Paragraph},
     shape::{Caption, CommonObjAttr, ShapeObject},
@@ -107,6 +107,9 @@ impl<'a> Scan<'a, '_> {
     }
     fn common(&self, c: &CommonObjAttr, raw: &[u8]) -> Result<(), Error> {
         self.raw_empty(&c.raw_extra, "common tail")?;
+        self.common_raw(raw)
+    }
+    fn common_raw(&self, raw: &[u8]) -> Result<(), Error> {
         let valid = match raw.len() {
             0 | 36 | 40 => true,
             // Legacy writer omits optional prevent_page_break and writes an
@@ -204,7 +207,17 @@ impl<'a> Scan<'a, '_> {
         self.keep(SourceNode::Control(c));
         match c {
             Control::Table(t) => {
-                self.common(&t.common, &t.raw_ctrl_data)?;
+                let raw = &t.raw_ctrl_data;
+                // HWP table headers can end in a zero word after an empty
+                // description (#9225). Keep both bytes for HWP serialization.
+                if matches!(raw.get(40..), Some([0, 0, 0, 0]))
+                    && t.common.description.is_empty()
+                    && t.common.raw_extra == [0, 0]
+                {
+                    self.common_raw(&raw[..42])?;
+                } else {
+                    self.common(&t.common, raw)?;
+                }
                 self.raw_empty(&t.raw_table_record_extra, "table record tail")?;
                 for (i, cell) in t.cells.iter().enumerate() {
                     self.at(Step::Cell(i), |s| {
@@ -228,7 +241,10 @@ impl<'a> Scan<'a, '_> {
             }
             Control::Shape(s) => self.at(Step::Shape, |scan| scan.shape(s)),
             Control::Picture(p) => self.picture(p),
-            Control::Equation(e) => self.common(&e.common, &e.raw_ctrl_data),
+            Control::Equation(e) => {
+                self.common(&e.common, &e.raw_ctrl_data)?;
+                self.caption(e.caption.as_ref())
+            }
             Control::Field(f) => {
                 // Hyperlink commands are inert document data here. Identity and
                 // range closure use the same Field path as ClickHere below.
@@ -253,8 +269,18 @@ impl<'a> Scan<'a, '_> {
             Control::ColumnDef(_) => Err(self.unsupported("ColumnDef")),
             Control::Header(_) => Err(self.unsupported("Header")),
             Control::Footer(_) => Err(self.unsupported("Footer")),
-            Control::Footnote(_) => Err(self.unsupported("Footnote")),
-            Control::Endnote(_) => Err(self.unsupported("Endnote")),
+            // 한컴 문서 끼워 넣기는 각주·미주를 함께 옮긴다. 번호는 넣은 뒤 문서 차례로 다시 매긴다.
+            Control::Footnote(n) => self.at(Step::Note, |s| s.paras(&n.paragraphs)),
+            Control::Endnote(n) => self.at(Step::Note, |s| s.paras(&n.paragraphs)),
+            // 각주·미주 문단 앞의 주석 번호 부호는 주석과 함께 옮긴다. 다른 자동 번호는 막는다.
+            Control::AutoNumber(a)
+                if matches!(
+                    a.number_type,
+                    AutoNumberType::Footnote | AutoNumberType::Endnote
+                ) =>
+            {
+                Ok(())
+            }
             Control::AutoNumber(_) => Err(self.unsupported("AutoNumber")),
             Control::NewNumber(_) => Err(self.unsupported("NewNumber")),
             Control::PageNumberPos(_) => Err(self.unsupported("PageNumberPos")),

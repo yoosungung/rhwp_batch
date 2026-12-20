@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use resvg::{tiny_skia, usvg};
 
-use super::{frame, images, text, xml};
+use super::{device_coverage, frame, images, text, xml};
 use crate::renderer::print_raster::Raster;
 
 const MAX_PIXELS: u64 = 67_108_864;
@@ -40,6 +40,7 @@ pub(crate) fn rasterize(
         .filter_map(|node| Some((node.attribute("id")?, node)))
         .collect::<HashMap<_, _>>();
     let mut edits = Vec::new();
+    super::gray_mask::sampled(&document, frame, matrix, root_matrix, &mut edits)?;
     // 비동기 host는 이 순회에서 모든 자원의 로드를 시작한다. 첫 대기 자원에서
     // 반환하면 사진 수만큼 프레임을 다시 요청해야 하므로 성공한 decode만 모은다.
     let mut decoded_images = HashMap::new();
@@ -83,6 +84,10 @@ pub(crate) fn rasterize(
         return None;
     }
     for node in document.descendants().filter(|node| node.is_element()) {
+        if let Some(marker) = node.attribute(device_coverage::ATTRIBUTE) {
+            let sampled = device_coverage::sampled_path(node, marker, matrix, root_matrix)?;
+            edits.push((node.range(), sampled));
+        }
         if let Some(value) = node.attribute(text::ATTRIBUTE) {
             let marker = text::Marker::read(value)?;
             let device = frame.text_device_matrix(marker.pdf, marker.window, matrix)?;

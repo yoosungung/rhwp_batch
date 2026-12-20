@@ -10,14 +10,20 @@ use crate::paint::shaping_glyph::lower_horizontal_shaping_page_sidecars;
 use crate::paint::shaping_glyph_vertical::lower_vertical_shaping_page_sidecars;
 use crate::paint::EmbeddedFontFace;
 use crate::renderer::render_tree::{
-    BoundingBox, ControlCode, NodeId, PageRenderTree, RectangleNode, RenderNode, RenderNodeType,
+    BoundingBox, ControlCode, GroupNode, NodeId, PageRenderTree, RectangleNode, RenderNode,
+    RenderNodeType, TextRunNode,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+mod body_clip;
+mod page_square_order;
 
 #[derive(Clone, Copy)]
 struct ImagePaintFrame {
     source: BoundingBox,
     paint: BoundingBox,
+    device_alpha_bands: bool,
 }
 
 impl ImagePaintFrame {
@@ -45,6 +51,8 @@ pub struct LayerBuilder {
     image_frames: HashMap<NodeId, ImagePaintFrame>,
     metafile_device_pixel_width: Option<f64>,
     hancom2024_print_bitmap: bool,
+    print_png_rgb555: Option<bool>,
+    print_bmp_full_color: bool,
     metafile_fonts: super::metafile_fonts::MetafileFonts,
     prior_print_solid_fill: bool,
     hangul2024_print: bool,
@@ -52,6 +60,8 @@ pub struct LayerBuilder {
     metafile_catalogue: Option<std::sync::Arc<super::metafile_print::Catalogue>>,
     shape_group_depth: usize,
     print_crop_marks: bool,
+    prior_print_alpha_order: u8,
+    print_alpha_order: u8,
 }
 
 impl LayerBuilder {
@@ -67,6 +77,8 @@ impl LayerBuilder {
             image_frames: HashMap::new(),
             metafile_device_pixel_width: None,
             hancom2024_print_bitmap: false,
+            print_png_rgb555: None,
+            print_bmp_full_color: false,
             metafile_fonts: Default::default(),
             prior_print_solid_fill: false,
             hangul2024_print: false,
@@ -74,6 +86,8 @@ impl LayerBuilder {
             metafile_catalogue: None,
             shape_group_depth: 0,
             print_crop_marks: false,
+            prior_print_alpha_order: 0,
+            print_alpha_order: 0,
         }
     }
 
@@ -94,6 +108,16 @@ impl LayerBuilder {
     /// 그림 색의 출력 세대를 장치 픽셀 값과 독립적으로 전달한다.
     pub fn with_hancom2024_print_bitmap(mut self, enabled: bool) -> Self {
         self.hancom2024_print_bitmap = enabled && self.profile == RenderProfile::Print;
+        self
+    }
+
+    pub(crate) fn with_print_png_rgb555(mut self, enabled: Option<bool>) -> Self {
+        self.print_png_rgb555 = enabled;
+        self
+    }
+
+    pub(crate) fn with_print_bmp_full_color(mut self, enabled: bool) -> Self {
+        self.print_bmp_full_color = enabled;
         self
     }
 
@@ -120,6 +144,33 @@ impl LayerBuilder {
         self
     }
 
+    pub(crate) fn with_prior_print_alpha_order(mut self, order: u8) -> Self {
+        self.prior_print_alpha_order = order;
+        self
+    }
+
+    pub(crate) fn page_print_alpha_count(tree: &PageRenderTree) -> (u8, bool) {
+        fn visit(node: &RenderNode, count: &mut u8, found: &mut bool) {
+            if !node.visible || node.editor_only {
+                return;
+            }
+            if let RenderNodeType::Image(image) = &node.node_type {
+                if !image.is_nonprinting_picture()
+                    && crate::renderer::image_resolver::print_transparent_png(image)
+                {
+                    *count = count.wrapping_add(1);
+                    *found = true;
+                }
+            }
+            for child in crate::renderer::paint_order::children(node) {
+                visit(child, count, found);
+            }
+        }
+        let (mut count, mut found) = (0, false);
+        visit(&tree.root, &mut count, &mut found);
+        (count, found)
+    }
+
     pub(crate) fn with_hangul2024_print(mut self, enabled: bool) -> Self {
         self.hangul2024_print = enabled;
         self.print_2024_raster = Some(enabled);
@@ -131,8 +182,8 @@ impl LayerBuilder {
         self
     }
 
-    pub(crate) fn page_has_print_solid_fill(tree: &PageRenderTree, hangul2024_print: bool) -> bool {
-        PagePaintContext::node_has_print_solid_fill(&tree.root, hangul2024_print)
+    pub(crate) fn node_has_print_solid_fill(node: &RenderNode, hangul2024_print: bool) -> bool {
+        PagePaintContext::node_has_print_solid_fill(node, hangul2024_print)
     }
 
     pub fn build(&mut self, tree: &PageRenderTree) -> PageLayerTree {
@@ -151,6 +202,16 @@ impl LayerBuilder {
         &mut self,
         tree: &PageRenderTree,
         fonts: &[EmbeddedFontFace<'_>],
+    ) -> PageLayerTree {
+        self.build_with_print_footer(tree, fonts, None, None)
+    }
+
+    pub(crate) fn build_with_print_footer(
+        &mut self,
+        tree: &PageRenderTree,
+        fonts: &[EmbeddedFontFace<'_>],
+        footer: Option<super::automatic_print_footer::AutomaticPrintFooter<'_>>,
+        image_pool: Option<&super::resources::ImageResourcePool>,
     ) -> PageLayerTree {
         if self.profile == RenderProfile::Print
             && !fonts.is_empty()
@@ -175,7 +236,8 @@ impl LayerBuilder {
         };
 
         let context = PagePaintContext::new(self.profile, page_width, page_height)
-            .with_hangul2024_print(self.hangul2024_print);
+            .with_hangul2024_print(self.hangul2024_print)
+            .with_implicit_footer_number(tree.frame.implicit_print_footer_number);
         self.image_page_size = (page_width, page_height);
         fn first_column(node: &RenderNode) -> Option<(f64, f64)> {
             if matches!(node.node_type, RenderNodeType::Column(_)) {
@@ -185,11 +247,23 @@ impl LayerBuilder {
             }
         }
         self.image_reference_origin = first_column(&tree.root).unwrap_or((0.0, 0.0));
+        let logical_width = page_width;
         let (page_width, page_height) = context.output_size();
         self.page_context = Some(context);
+        self.print_alpha_order = self.prior_print_alpha_order;
         self.image_frames.clear();
 
-        let mut children = self.build_children(&tree.root);
+        let mut children = self.build_children(&tree.root, &tree.root);
+        page_square_order::merge_square_page_order(&mut children, || {
+            page_square_order::page_object_paths(&tree.root)
+        });
+        if self.profile == RenderProfile::Print {
+            if let Some(footer) =
+                footer.and_then(|footer| footer.layer(logical_width, self.layout_dpi))
+            {
+                children.push(footer);
+            }
+        }
         if self.print_crop_marks {
             // 한컴 Print의 재단선은 종이 네 모서리를 중심으로 10mm씩 뻗는다.
             // 종이 바깥 부분은 출력 장치가 자르며 화면 조판에는 참여하지 않는다.
@@ -255,6 +329,7 @@ impl LayerBuilder {
             &mut layer_tree.resources,
             fonts,
             &claimed_glyph_run_sources,
+            image_pool,
         );
         context.publish_table_border_geometry(&mut layer_tree.root);
         context.publish_decoration_geometry(&mut layer_tree.root);
@@ -263,10 +338,11 @@ impl LayerBuilder {
             self.prior_print_solid_fill,
             self.hangul2024_print,
         );
+        crate::diagnostics::perf_counters::record_layer_tree_build();
         layer_tree
     }
 
-    fn build_children(&mut self, node: &RenderNode) -> Vec<LayerNode> {
+    fn build_children(&mut self, node: &RenderNode, source: &RenderNode) -> Vec<LayerNode> {
         let previous_origin = self.image_reference_origin;
         if matches!(node.node_type, RenderNodeType::Column(_)) {
             self.image_reference_origin = (node.bbox.x, node.bbox.y);
@@ -283,8 +359,16 @@ impl LayerBuilder {
                 .page_context
                 .map(PagePaintContext::without_rectangle_mapping);
         }
-        let mut children = crate::renderer::paint_order::children(node)
-            .filter_map(|child| self.build_node(child))
+        let mut previous_text = None;
+        let mut children = crate::renderer::paint_order::children(source)
+            .filter_map(|child| {
+                let layer = self.build_node(child, previous_text);
+                previous_text = match &child.node_type {
+                    RenderNodeType::TextRun(run) => Some(run),
+                    _ => None,
+                };
+                layer
+            })
             .collect::<Vec<_>>();
         self.page_context = previous_context;
         self.shape_group_depth = previous_group_depth;
@@ -309,29 +393,11 @@ impl LayerBuilder {
         children
     }
 
-    fn build_node(&mut self, node: &RenderNode) -> Option<LayerNode> {
-        if let Some(paths) = &node.paint_clip {
-            let mut unclipped = node.clone();
-            unclipped.paint_clip = None;
-            let child = self.build_node(&unclipped)?;
-            return Some(LayerNode {
-                bounds: node.bbox,
-                source_node_id: Some(node.id),
-                layer: node.layer,
-                kind: LayerNodeKind::ClipPath {
-                    paths: paths.clone(),
-                    child: Box::new(child),
-                },
-            });
-        }
-        if !self.profile.shows_editor_visuals() {
-            if let Some(bbox) = node.print_bbox {
-                let mut print_node = node.clone();
-                print_node.bbox = bbox;
-                print_node.print_bbox = None;
-                return self.build_node(&print_node);
-            }
-        }
+    fn build_node(
+        &mut self,
+        node: &RenderNode,
+        previous_text: Option<&TextRunNode>,
+    ) -> Option<LayerNode> {
         if !node.visible || (node.editor_only && !self.profile.shows_editor_visuals()) {
             return None;
         }
@@ -341,22 +407,110 @@ impl LayerBuilder {
                     placeholder.kind
                         == crate::renderer::render_tree::PlaceholderKind::MissingPicture
                 }
-                // #8858 그림 미지정과 #8957 미해결 연결 그림의 편집용 표시를 제외한다.
-                RenderNodeType::Image(image) => image.is_nonprinting_picture_placeholder(),
+                // 편집용 미지정·연결 그림 표시와 Print가 지원하지 않는 Picture 코덱.
+                RenderNodeType::Image(image) => image.is_nonprinting_picture(),
                 _ => false,
             }
         {
             return None;
         }
 
+        let child = self.build_unclipped(node, node, previous_text)?;
+        let Some(paths) = &node.paint_clip else {
+            return Some(child);
+        };
+        Some(LayerNode {
+            bounds: node.bbox,
+            source_node_id: Some(node.id),
+            layer: node.layer,
+            kind: LayerNodeKind::ClipPath {
+                paths: paths.clone(),
+                child: Box::new(child),
+            },
+        })
+    }
+
+    /// 변환하는 것은 현재 노드의 기하뿐이다. 자식은 원본에서 한 번만 순회한다.
+    fn build_unclipped(
+        &mut self,
+        node: &RenderNode,
+        source: &RenderNode,
+        previous_text: Option<&TextRunNode>,
+    ) -> Option<LayerNode> {
+        // 인쇄 상자만 덮어쓰더라도 원본 그림 바이트는 그대로 빌린다.
+        let kind = &node.node_type;
+        let mut print_node;
+        let node = if let Some(bbox) = node
+            .print_bbox
+            .filter(|_| !self.profile.shows_editor_visuals())
+        {
+            print_node = node.paint_header();
+            print_node.bbox = bbox;
+            &print_node
+        } else {
+            node
+        };
+
+        // 기울인 도형은 원래 크기로 그린 몸체·글을 한 변환 묶음으로 기울인다.
+        if let Some(skew) = node_skew(node) {
+            let mut local = node.paint_header();
+            clear_skew(&mut local);
+            // 한/글 12.30은 그림자를 기울인 외곽에서 다시 잰다: 기울인 실루엣을 기울인 외접 상자 기준 그림자 행렬로 옮긴다.
+            let [x, y, w, h] = crate::model::shape::shadow::transformed_box(
+                skew,
+                [node.bbox.x, node.bbox.y, node.bbox.width, node.bbox.height],
+            );
+            if let Some(parts) =
+                super::parallel_shadow::split_on(&local, BoundingBox::new(x, y, w, h))
+            {
+                let shadow =
+                    self.build_unclipped(&parts.silhouette, &parts.silhouette, previous_text)?;
+                let body = self.build_unclipped(&parts.body, source, previous_text)?;
+                let mut group = LayerNode::group(
+                    node.bbox,
+                    Some(node.id),
+                    vec![
+                        super::parallel_shadow::transformed(
+                            super::parallel_shadow::transformed(shadow, skew),
+                            parts.matrix,
+                        ),
+                        super::parallel_shadow::transformed(body, skew),
+                    ],
+                    CacheHint::None,
+                    GroupKind::Generic,
+                )
+                .with_layer(node.layer);
+                group.bounds = group.visual_bounds(true);
+                return Some(group);
+            }
+            let child = self.build_unclipped(&local, source, previous_text)?;
+            let mut group = LayerNode::group(
+                node.bbox,
+                Some(node.id),
+                vec![child],
+                CacheHint::None,
+                GroupKind::Group(GroupNode {
+                    paint_transform: Some(skew),
+                    section_index: None,
+                    para_index: None,
+                    control_index: None,
+                    cell_context: None,
+                }),
+            )
+            .with_layer(node.layer);
+            group.bounds = group.visual_bounds(true);
+            return Some(group);
+        }
+
         if let Some(parts) = super::parallel_shadow::split(node) {
-            let shadow = self.build_node(&parts.silhouette)?;
-            let body = self.build_node(&parts.body)?;
+            let shadow =
+                self.build_unclipped(&parts.silhouette, &parts.silhouette, previous_text)?;
+            let body = self.build_unclipped(&parts.body, source, previous_text)?;
             let mut group = LayerNode::group(
                 node.bbox,
                 Some(node.id),
                 vec![
-                    super::parallel_shadow::translated(shadow, parts.offset),
+                    super::parallel_shadow::transformed(shadow, parts.matrix),
                     body,
                 ],
                 CacheHint::None,
@@ -371,9 +525,9 @@ impl LayerBuilder {
         // paint transforms affect only the outline, so move it to one common
         // subtree group and clear the primitive transform to avoid double use.
         if let RenderNodeType::Rectangle(rect) = &node.node_type {
-            if rect.transform.has_transform() && !node.children.is_empty() {
+            if rect.transform.has_transform() && !source.children.is_empty() {
                 let matrix = rect.transform.matrix_about(node.bbox);
-                let mut local = node.clone();
+                let mut local = node.paint_header();
                 if let RenderNodeType::Rectangle(rect) = &mut local.node_type {
                     rect.transform = Default::default();
                 }
@@ -381,7 +535,7 @@ impl LayerBuilder {
                 self.page_context = self
                     .page_context
                     .map(PagePaintContext::without_rectangle_mapping);
-                let child = self.build_node(&local);
+                let child = self.build_unclipped(&local, source, previous_text);
                 self.page_context = previous_context;
                 let child = child?;
                 let mut group = LayerNode::group(
@@ -394,6 +548,7 @@ impl LayerBuilder {
                         section_index: rect.section_index,
                         para_index: rect.para_index,
                         control_index: rect.control_index,
+                        cell_context: None,
                     }),
                 )
                 .with_layer(node.layer);
@@ -403,13 +558,23 @@ impl LayerBuilder {
         }
 
         let mut image_fill_clip = None;
-        let own_ops = match &node.node_type {
+        let mut picture_shadow = None;
+        let mut image_band_bounds = None;
+        let own_ops = match kind {
             RenderNodeType::PageBackground(background) => Some(vec![PaintOp::page_background(
                 node.bbox,
                 background.clone(),
             )]),
             RenderNodeType::TextRun(run) => {
                 let mut run = run.clone();
+                let bbox = self.page_context.map_or(node.bbox, |context| {
+                    context.place_implicit_footer_number(
+                        node.id,
+                        &mut run,
+                        node.bbox,
+                        self.layout_dpi,
+                    )
+                });
                 if run
                     .char_overlap
                     .as_ref()
@@ -444,7 +609,7 @@ impl LayerBuilder {
                             super::dot_leader::prepare(&self.metafile_fonts, node.bbox, &mut run);
                     }
                 }
-                let mut ops = text_run_ops(node.bbox, run, self.output_options);
+                let mut ops = text_run_ops(bbox, run, self.output_options, previous_text);
                 ops.extend(
                     leader_paths
                         .into_iter()
@@ -465,6 +630,9 @@ impl LayerBuilder {
                 let pixel = self
                     .metafile_device_pixel_width
                     .filter(|_| self.hancom2024_print_bitmap);
+                let image_owner = rect
+                    .image_frame_owner
+                    .and_then(|owner| self.image_frames.get(&owner));
                 if let Some(context) = self.page_context {
                     // 그림의 물리 띠·외곽 pen은 비트맵 색상 세대와 별개의
                     // Print 계약이다. 독립 2022·2024 Print가 같은 600dpi
@@ -472,21 +640,20 @@ impl LayerBuilder {
                     context.picture_border_pen(
                         &mut rect,
                         Some(self.layout_dpi / crate::renderer::print_picture_pen::DEVICE_DPI),
+                        self.shape_group_depth > 0,
+                        image_owner.is_some_and(|owner| owner.device_alpha_bands),
                     );
                 }
-                let image_frame = rect
-                    .image_frame_owner
-                    .and_then(|owner| self.image_frames.get(&owner))
-                    .map(|frame| {
-                        let source = if rect.picture_border_width_hu == Some(0) {
-                            frame.source
-                        } else {
-                            node.bbox
-                        };
-                        self.page_context
-                            .and_then(|context| context.picture_border_frame(source, &rect))
-                            .unwrap_or_else(|| frame.border_frame(node.bbox))
-                    });
+                let image_frame = image_owner.map(|frame| {
+                    let source = if rect.picture_border_width_hu == Some(0) {
+                        frame.source
+                    } else {
+                        node.bbox
+                    };
+                    self.page_context
+                        .and_then(|context| context.picture_border_frame(source, &rect))
+                        .unwrap_or_else(|| frame.border_frame(node.bbox))
+                });
                 let frame = image_frame.unwrap_or_else(|| {
                     self.page_context.map_or(node.bbox, |context| {
                         context.rectangle_frame(node, &mut rect, pixel)
@@ -505,7 +672,11 @@ impl LayerBuilder {
                         })
                     }
                 };
-                if let Some(fill_frame) = fill_frame {
+                if let Some(ring) = image_owner
+                    .and_then(|owner| super::picture_border::cosmetic_ring(owner.paint, &rect))
+                {
+                    Some(vec![ring])
+                } else if let Some(fill_frame) = fill_frame {
                     let fill = super::rectangle_fill::take_fill(&mut rect);
                     Some(vec![
                         PaintOp::rectangle(map_fill(fill_frame, &fill), fill),
@@ -520,6 +691,11 @@ impl LayerBuilder {
             }
             RenderNodeType::Path(path) => Some(vec![PaintOp::path(node.bbox, path.clone())]),
             RenderNodeType::Image(image) => {
+                let transparent_png = self.profile == RenderProfile::Print
+                    && crate::renderer::image_resolver::print_transparent_png(image);
+                if transparent_png {
+                    self.print_alpha_order = self.print_alpha_order.wrapping_add(1);
+                }
                 let pixel = self
                     .metafile_device_pixel_width
                     .filter(|_| self.hancom2024_print_bitmap);
@@ -535,6 +711,11 @@ impl LayerBuilder {
                     self.page_context
                         .map_or(node.bbox, |context| context.image_frame(node, image, pixel))
                 };
+                picture_shadow = crate::renderer::image_resolver::prepare_picture_shadow(
+                    image,
+                    frame,
+                    self.layout_dpi,
+                );
                 if image_fill_clip.is_none()
                     && !node.layer.as_ref().is_some_and(|layer| layer.master_page)
                     && (self.hancom2024_print_bitmap
@@ -548,6 +729,7 @@ impl LayerBuilder {
                         ImagePaintFrame {
                             source: node.bbox,
                             paint: frame,
+                            device_alpha_bands: false,
                         },
                     );
                 }
@@ -561,30 +743,124 @@ impl LayerBuilder {
                 {
                     vec![PaintOp::path(frame, path)]
                 } else {
-                    let mut image = image.clone();
-                    image.hancom2024_print_bitmap = self.hancom2024_print_bitmap && !pdf_samples;
-                    if centered_fill_frame {
-                        // 원본의 가운데 채움 속성은 유지하고, 공통 프레임으로
-                        // 투영한 paint 연산만 그 프레임 전체에 그림을 재생한다.
-                        image.fill_mode = Some(crate::model::style::ImageFillMode::FitToSize);
-                    }
+                    let print_bitmap = self.hancom2024_print_bitmap && !pdf_samples;
                     let mut soft_edge_payload =
                         crate::renderer::image_resolver::prepare_picture_soft_edge(
-                            &mut image,
+                            image,
                             frame,
                             node.bbox,
                             self.layout_dpi,
-                            self.shape_group_depth == 0,
+                            self.shape_group_depth == 0 && print_bitmap,
                         );
                     let soft_edge_prepared = soft_edge_payload.is_some();
+                    // 띠·잘린 BMP는 원본을 버리므로 실제로 보관할 때까지 복사를 미룬다.
+                    let mut image = if let Some(payload) = &soft_edge_payload {
+                        let mut effect = image.with_data(Some(payload.data.clone()));
+                        effect.crop = None;
+                        effect.original_size_hu = None;
+                        Cow::Owned(effect)
+                    } else {
+                        Cow::Borrowed(image)
+                    };
+                    if image.hancom2024_print_bitmap != print_bitmap {
+                        image.to_mut().hancom2024_print_bitmap = print_bitmap;
+                    }
+                    if centered_fill_frame {
+                        // 원본의 가운데 채움 속성은 유지하고, 공통 프레임으로
+                        // 투영한 paint 연산만 그 프레임 전체에 그림을 재생한다.
+                        image.to_mut().fill_mode =
+                            Some(crate::model::style::ImageFillMode::FitToSize);
+                    }
                     let group_projection = (self.shape_group_depth > 0
                         && image_fill_clip.is_none())
-                    .then(|| super::group_picture::project(&image, frame, self.layout_dpi))
+                    .then(|| {
+                        super::group_picture::project(
+                            image.to_mut(),
+                            frame,
+                            self.layout_dpi,
+                            self.print_png_rgb555,
+                            self.print_bmp_full_color,
+                        )
+                    })
                     .flatten();
-                    if let Some((full, image, payload)) = group_projection {
-                        image_fill_clip = Some(frame);
-                        vec![PaintOp::image(full, image, Some(payload))]
+                    // #8480 2020·2022 한컴 PDF의 기본 매체는 작은 문서에서도 A4다.
+                    // 메타파일의 a4_pen_frame과 같이 장치 표본의 축만 매체에서 구한다.
+                    // 논리 페이지·그림의 위치와 클립, 2024 사용자 용지는 보존한다.
+                    use crate::renderer::print_raster::PrintRasterFrame;
+                    let bitmap_sheet = if !self.hancom2024_print_bitmap
+                        && self.image_page_size.0
+                            <= crate::renderer::hwpunit_to_px(59_528, self.layout_dpi)
+                        && self.image_page_size.1
+                            <= crate::renderer::hwpunit_to_px(84_189, self.layout_dpi)
+                    {
+                        (
+                            crate::renderer::hwpunit_to_px(59_528, self.layout_dpi),
+                            crate::renderer::hwpunit_to_px(84_189, self.layout_dpi),
+                        )
                     } else {
+                        self.image_page_size
+                    };
+                    let print_frame = (self.profile == RenderProfile::Print
+                        && self.shape_group_depth == 0
+                        && !soft_edge_prepared
+                        && image_fill_clip.is_none())
+                    .then(|| {
+                        PrintRasterFrame::new(
+                            bitmap_sheet,
+                            self.image_reference_origin,
+                            node.bbox,
+                            self.layout_dpi,
+                        )
+                    })
+                    .flatten();
+                    if let Some((full, payload)) = group_projection {
+                        image_fill_clip = Some(frame);
+                        vec![PaintOp::image(full, image.into_owned(), Some(payload))]
+                    } else if let Some((draw, payload)) = print_frame.and_then(|device_frame| {
+                        crate::renderer::image_resolver::print_bottom_cropped_bmp(
+                            &image,
+                            frame,
+                            self.layout_dpi,
+                            device_frame,
+                        )
+                    }) {
+                        image_fill_clip = Some(frame);
+                        let mut image = image.with_data(None);
+                        crate::renderer::image_resolver::normalize_resolved_image_window(
+                            &mut image, &payload,
+                        );
+                        vec![PaintOp::image(draw, image, Some(payload))]
+                    } else if let Some(bands) = print_frame.and_then(|device_frame| {
+                        crate::renderer::image_resolver::print_jpeg_bands(
+                            &image,
+                            frame,
+                            self.layout_dpi,
+                            self.print_png_rgb555,
+                            device_frame,
+                        )
+                    }) {
+                        image_band_bounds = Some(frame);
+                        if bands
+                            .first()
+                            .is_some_and(|(draw, _)| draw.width > frame.width)
+                        {
+                            image_fill_clip = Some(frame);
+                        }
+                        // 띠의 출력 바이트는 원본 BinData와 독립이다.
+                        let image = image.with_data(None);
+                        bands
+                            .into_iter()
+                            .map(|(bbox, payload)| {
+                                PaintOp::image(bbox, image.clone(), Some(payload))
+                            })
+                            .collect()
+                    } else {
+                        let mut image = image.into_owned();
+                        if print_frame.is_some() && !self.hancom2024_print_bitmap && !pdf_samples {
+                            crate::renderer::image_resolver::intersect_print_bitmap_crop(
+                                &mut image,
+                            );
+                        }
                         crate::renderer::image_resolver::publish_print_jpeg_crop(&mut image);
                         let device_effect = soft_edge_payload.as_ref().is_some_and(|p| {
                             p.kind == crate::paint::ResolvedImageKind::OutputDeviceWindow
@@ -594,7 +870,29 @@ impl LayerBuilder {
                         } else {
                             None
                         };
-                        let mut resolved = resolved_effect
+                        let device_alpha =
+                            (transparent_png && self.shape_group_depth == 0 && !soft_edge_prepared)
+                                .then(|| self.page_context?.alpha_device_frame(node, &image))
+                                .flatten()
+                                .and_then(|(device_frame, grid)| {
+                                    let payload = grid.payload(&image, self.print_alpha_order)?;
+                                    Some((device_frame, payload))
+                                });
+                        let has_device_alpha = device_alpha.is_some();
+                        let mut resolved = device_alpha
+                            .map(|(device_frame, payload)| {
+                                frame = device_frame;
+                                self.image_frames.insert(
+                                    node.id,
+                                    ImagePaintFrame {
+                                        source: node.bbox,
+                                        paint: frame,
+                                        device_alpha_bands: true,
+                                    },
+                                );
+                                payload
+                            })
+                            .or(resolved_effect)
                             .or_else(|| {
                                 (self.profile == RenderProfile::Print)
                                     .then(|| {
@@ -602,9 +900,28 @@ impl LayerBuilder {
                                             &image,
                                             frame,
                                             self.layout_dpi,
+                                            self.print_png_rgb555,
+                                            self.print_bmp_full_color,
                                         )
                                     })
                                     .flatten()
+                            })
+                            .or_else(|| {
+                                if self.profile != RenderProfile::Print
+                                    || self.hancom2024_print_bitmap
+                                    || self.shape_group_depth > 0
+                                    || image_fill_clip.is_some()
+                                    || image.source_rect.is_some()
+                                {
+                                    return None;
+                                }
+                                let width =
+                                    self.page_context?.image_codec_width_points(&image, frame)?;
+                                crate::renderer::image_resolver::print_resampled_bitmap_window(
+                                    &image,
+                                    width,
+                                    self.print_png_rgb555,
+                                )
                             })
                             .or_else(|| {
                                 if self.profile != RenderProfile::Print
@@ -636,6 +953,7 @@ impl LayerBuilder {
                                                 node.bbox.height * 72.0 / self.layout_dpi,
                                             ),
                                             self.shape_group_depth > 0,
+                                            self.print_png_rgb555,
                                         )
                                     })
                             })
@@ -657,6 +975,32 @@ impl LayerBuilder {
                                     &self.metafile_fonts,
                                 )
                             });
+                        if self.profile == RenderProfile::Print && !self.hancom2024_print_bitmap {
+                            if let Some(payload) = resolved.as_mut() {
+                                super::metafile_print::place_device_strokes(
+                                    &image,
+                                    node.bbox,
+                                    self.image_page_size,
+                                    self.image_reference_origin,
+                                    self.layout_dpi,
+                                    payload,
+                                );
+                                super::metafile_print::place_monochrome_tiles(
+                                    &image,
+                                    node.bbox,
+                                    self.layout_dpi,
+                                    payload,
+                                );
+                                super::metafile_print::gray_mask::prepare(
+                                    &image,
+                                    node.bbox,
+                                    self.image_page_size,
+                                    self.image_reference_origin,
+                                    self.layout_dpi,
+                                    payload,
+                                );
+                            }
+                        }
                         if let Some(window) =
                             crate::renderer::image_resolver::resolve_print_jpeg_window(
                                 &mut image,
@@ -670,24 +1014,22 @@ impl LayerBuilder {
                                 &p.data,
                             ) && !image.transform.has_transform()
                         }) {
-                            if let Some(frame) =
-                                crate::renderer::print_raster::PrintRasterFrame::new(
-                                    self.image_page_size,
-                                    self.image_reference_origin,
-                                    // 원본 꼭짓점이 정한 내부 그림 창에 맞춘 장치 표본이다.
-                                    // 개체의 흐름 프레임을 쓰면 작은 그림의 가운데 내용이 clip 밖으로 밀린다.
-                                    if image.source_rect.is_some() {
-                                        image.transformed_paint_bbox(&frame)
-                                    } else {
-                                        node.bbox
-                                    },
-                                    self.layout_dpi,
-                                )
-                            {
+                            if let Some(frame) = PrintRasterFrame::new(
+                                bitmap_sheet,
+                                self.image_reference_origin,
+                                // 원본 꼭짓점이 정한 내부 그림 창에 맞춘 장치 표본이다.
+                                // 개체의 흐름 프레임을 쓰면 작은 그림의 가운데 내용이 clip 밖으로 밀린다.
+                                if image.source_rect.is_some() {
+                                    image.transformed_paint_bbox(&frame)
+                                } else {
+                                    node.bbox
+                                },
+                                self.layout_dpi,
+                            ) {
                                 frame.attach(&mut payload.data);
                             }
                         }
-                        if self.profile == RenderProfile::Print {
+                        if self.profile == RenderProfile::Print && !has_device_alpha {
                             if let Some((alpha_frame, payload)) =
                                 crate::renderer::print_raster::PrintRasterFrame::new(
                                     self.image_page_size,
@@ -766,6 +1108,16 @@ impl LayerBuilder {
                                 resolved = soft_edge_payload;
                             }
                         }
+                        if let Some(transfer) = print_frame.and_then(|device| {
+                            crate::renderer::image_resolver::single_pixel_transfer_frame(
+                                &image,
+                                device,
+                                self.layout_dpi,
+                            )
+                        }) {
+                            image_fill_clip = Some(frame);
+                            frame = transfer;
+                        }
                         vec![PaintOp::image(frame, image, resolved)]
                     }
                 };
@@ -789,13 +1141,18 @@ impl LayerBuilder {
             }
             RenderNodeType::RawSvg(raw) => Some(vec![PaintOp::raw_svg(
                 node.bbox,
-                crate::paint::metafile::raw_svg(raw, self.metafile_device_pixel_width),
+                crate::paint::metafile::raw_svg(
+                    raw,
+                    self.metafile_device_pixel_width,
+                    self.profile == RenderProfile::Print,
+                ),
             )]),
             _ => None,
         };
 
         if let Some(ops) = own_ops {
-            let own_bounds = ops.first().map_or(node.bbox, PaintOp::bounds);
+            let own_bounds =
+                image_band_bounds.unwrap_or_else(|| ops.first().map_or(node.bbox, PaintOp::bounds));
             let mut own_leaf =
                 LayerNode::leaf(own_bounds, Some(node.id), ops).with_layer(node.layer);
             own_leaf = super::metafile_picture::lower(own_leaf);
@@ -809,15 +1166,29 @@ impl LayerBuilder {
                 )
                 .with_layer(node.layer);
             }
+            if let Some(shadow) = picture_shadow {
+                let shadow =
+                    LayerNode::leaf(shadow.bounds(), None, vec![shadow]).with_layer(node.layer);
+                let mut group = LayerNode::group(
+                    node.bbox,
+                    Some(node.id),
+                    vec![shadow, own_leaf],
+                    CacheHint::None,
+                    GroupKind::Generic,
+                )
+                .with_layer(node.layer);
+                group.bounds = group.visual_bounds(true);
+                own_leaf = group;
+            }
             // 내부 문단이 없는 사각형도 원본 컨트롤 부호를 출력해야 한다.
             let has_source_marker = self.output_options.show_control_codes
                 && matches!(node.control_code, ControlCode::Rectangle(_));
-            return if node.children.is_empty() && !has_source_marker {
+            return if source.children.is_empty() && !has_source_marker {
                 Some(own_leaf)
             } else {
-                let mut children = Vec::with_capacity(node.children.len() + 1);
+                let mut children = Vec::with_capacity(source.children.len() + 1);
                 children.push(own_leaf);
-                children.extend(self.build_children(node));
+                children.extend(self.build_children(node, source));
                 Some(
                     LayerNode::group(
                         node.bbox,
@@ -843,24 +1214,11 @@ impl LayerBuilder {
                 let child = LayerNode::group(
                     node.bbox,
                     Some(node.id),
-                    self.build_children(node),
+                    self.build_children(node, source),
                     self.cache_hint_for(&node.node_type),
                     GroupKind::Body,
                 );
-                let effective_clip =
-                    super::text_shadow::flow_bounds(&child).map_or(effective_clip, |shadow| {
-                        let x = effective_clip.x.min(shadow.x);
-                        let y = effective_clip.y.min(shadow.y);
-                        BoundingBox::new(
-                            x,
-                            y,
-                            (effective_clip.x + effective_clip.width).max(shadow.x + shadow.width)
-                                - x,
-                            (effective_clip.y + effective_clip.height)
-                                .max(shadow.y + shadow.height)
-                                - y,
-                        )
-                    });
+                let effective_clip = self.body_flow_clip(&child, effective_clip);
                 Some(
                     LayerNode::clip_rect(
                         node.bbox,
@@ -873,9 +1231,10 @@ impl LayerBuilder {
                 )
             }
             RenderNodeType::TableCell(cell) if cell.clip => {
-                let children = self.build_children(node);
+                let children = self.build_children(node, source);
                 Some(super::cell_clip::build(
                     node,
+                    &source.children,
                     cell,
                     children,
                     self.cache_hint_for(&node.node_type),
@@ -889,7 +1248,7 @@ impl LayerBuilder {
                 let child = LayerNode::group(
                     node.bbox,
                     Some(node.id),
-                    self.build_children(node),
+                    self.build_children(node, source),
                     self.cache_hint_for(&node.node_type),
                     GroupKind::TextBox,
                 );
@@ -902,7 +1261,7 @@ impl LayerBuilder {
                 LayerNode::group(
                     node.bbox,
                     Some(node.id),
-                    self.build_children(node),
+                    self.build_children(node, source),
                     self.cache_hint_for(&node.node_type),
                     self.group_kind_for(&node.node_type),
                 )
@@ -1068,6 +1427,7 @@ fn text_run_ops(
     bbox: crate::renderer::render_tree::BoundingBox,
     run: crate::renderer::render_tree::TextRunNode,
     output_options: LayerOutputOptions,
+    previous: Option<&TextRunNode>,
 ) -> Vec<PaintOp> {
     let has_char_overlap = run.char_overlap.is_some();
     let show_text_marks = output_options.show_paragraph_marks || output_options.show_control_codes;
@@ -1089,7 +1449,7 @@ fn text_run_ops(
             + has_strikethrough as usize
             + has_emphasis_dot as usize,
     );
-    ops.push(PaintOp::text_run(bbox, run.clone()));
+    super::syloti_marks::push_text(&mut ops, bbox, &run, previous);
     if has_char_overlap {
         ops.push(PaintOp::char_overlap(bbox, run.clone()));
     }
@@ -1121,6 +1481,24 @@ fn text_run_ops(
         ));
     }
     ops
+}
+
+fn node_skew(node: &RenderNode) -> Option<[f64; 6]> {
+    match &node.node_type {
+        RenderNodeType::Rectangle(rect) => rect.transform.skew,
+        RenderNodeType::Ellipse(ellipse) => ellipse.transform.skew,
+        RenderNodeType::Path(path) => path.transform.skew,
+        _ => None,
+    }
+}
+
+fn clear_skew(node: &mut RenderNode) {
+    match &mut node.node_type {
+        RenderNodeType::Rectangle(rect) => rect.transform.skew = None,
+        RenderNodeType::Ellipse(ellipse) => ellipse.transform.skew = None,
+        RenderNodeType::Path(path) => path.transform.skew = None,
+        _ => {}
+    }
 }
 
 #[cfg(test)]

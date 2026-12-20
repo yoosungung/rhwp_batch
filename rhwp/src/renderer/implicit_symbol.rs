@@ -3,36 +3,174 @@
 //! 독립 한컴 Print `pdf/basic/sungeo-hwp-2020.pdf` 5쪽의 Wingdings-Regular
 //! (xref 36, glyph 3): UPEM 2048, advance 937, 윤곽 (173,444)..(765,1036).
 //! U+F09F의 원은 U+2022를 대체 face로 그린 원과 서로 다른 글리프다.
+//! 지정 공식 파일 형식 PDF 70쪽의 Wingdings-Regular glyph 3은 같은 전진·상자의
+//! 네모다. U+F0A7을 표시용 U+25AA 글꼴의 폭·잉크로 바꾸지 않는다.
+//!
+//! U+F0A1(Wingdings 0xA1)은 굵은 고리다. 독립 한컴 2022 Print
+//! `pdf/issue614/issue614-bullet-end-char-shape-2022.pdf` 2쪽 F3(xref 22, glyph 3)과
+//! 한컴 2020 Print `pdf/issue8680/wingdings_pua_symbols-hwpx-2020.pdf` 1쪽 F2(xref 14,
+//! glyph 7)의 윤곽 좌표가 같다: UPEM 2048, advance 1825, 바깥 (173,0)..(1653,1480),
+//! 안쪽 (321,148)..(1505,1332). 표시용 U+25CB(○)는 전각에 가까운 가는 원이라 지름이
+//! 더 크고 선이 가늘다. 웹한글기안기 Haan Wings 출력(#8680 이력)과 구별한다.
+//! 같은 2020 Print 계열 `pdf/1480000-201900042-chemical-labeling-standards-2020.pdf`
+//! 16쪽 Wingdings(xref 44)도 0xA1을 같은 윤곽(glyph 3)으로, U+F06F(0x6F, glyph 4)를
+//! 굵은 네모 틀로 싣는다: advance 1825, 바깥 (173,0)..(1653,1480), 안쪽
+//! (370,197)..(1456,1283). 표시용 U+25A1(□)의 가는 틀로 바꾸지 않는다.
+//!
+//! U+F06C(Wingdings 0x6C)는 꽉 찬 원이다. 1191000 「과학기술정책 역량 강화방안」 한컴 2020
+//! Print 340쪽의 `INPILL+Wingdings-Regular` glyph 3: UPEM 2048, advance 1529, 윤곽
+//! (173,148)..(1358,1332). 같은 PDF의 glyph 4(U+F09F)가 위의 937 / (173,444)..(765,1036)과
+//! 같아 같은 프로그램이다. 표시용 U+25CF(●)를 문단 글꼴의 대체 글리프로 그리면 지름이 더
+//! 크다(#10370).
+//!
+//! U+F077은 `mydocs/pr/assets/pr8319_evidence_alignment_20261027/official-pdf/hancom-print/ssec2609-2020.pdf`
+//! 10·26쪽의 Wingdings-Regular CID 4와 통계청 2024년 주요업무 추진계획 한컴 2022 Print
+//! 8쪽의 CID 3에서 같은 마름모다. 두 프로그램 모두 UPEM 2048, advance 1183,
+//! 꼭짓점 (173,740), (592,1159), (1010,740), (592,321)을 기록한다.
 
 use super::TextStyle;
 
+#[derive(Clone, Copy)]
+pub(crate) enum InkShape {
+    Ellipse,
+    Rectangle,
+    Diamond,
+    /// 바깥 타원에서 같은 중심의 안쪽 타원(반지름 × `inner`)을 뺀 고리.
+    Ring {
+        inner: f64,
+    },
+    /// 바깥 사각형에서 같은 중심의 안쪽 사각형(반폭 × `inner`)을 뺀 틀.
+    Frame {
+        inner: f64,
+        /// 굵게 획까지 반영한 윤곽에는 합성 볼드를 다시 덧그리지 않는다.
+        emboldened: bool,
+    },
+}
+
+pub(crate) fn diamond_vertices(cx: f64, cy: f64, rx: f64, ry: f64) -> [(f64, f64); 4] {
+    // 원 글리프의 오른쪽 꼭짓점은 중심에서 418단위, 다른 쪽은 419단위다.
+    [
+        (cx - rx, cy),
+        (cx, cy - ry),
+        (cx + rx * (418.0 / 419.0), cy),
+        (cx, cy + ry),
+    ]
+}
+
 pub(crate) fn advance_em(source: char) -> Option<f64> {
-    (source == '\u{f09f}').then_some(937.0 / 2048.0)
+    match source {
+        '\u{f077}' => Some(1183.0 / 2048.0),
+        '\u{f09f}' | '\u{f0a7}' => Some(937.0 / 2048.0),
+        '\u{f0a1}' | '\u{f06f}' => Some(1825.0 / 2048.0),
+        '\u{f06c}' => Some(1529.0 / 2048.0),
+        _ => None,
+    }
+}
+
+fn has_original_hft_bullet(style: &TextStyle) -> bool {
+    style.source_font_is_hft
+        && !style.italic
+        && style
+            .original_glyph_metric_family
+            .as_deref()
+            .is_some_and(|face| face == "한양신명조")
 }
 
 /// 일대일 표시 투영만 원 주소를 연결한다. 옛한글 확장 등은 추측하지 않는다.
-pub(crate) fn sources(source: &str, display: &str) -> Option<Vec<char>> {
-    if !source.contains('\u{f09f}') || source.chars().count() != display.chars().count() {
+pub(crate) fn sources(source: &str, display: &str, style: &TextStyle) -> Option<Vec<char>> {
+    if !source.chars().any(|ch| {
+        advance_em(ch).is_some()
+            || super::layout::is_ideographic_variation_selector(ch)
+            || (ch == '•' && has_original_hft_bullet(style))
+    }) || source.chars().count() != display.chars().count()
+    {
         return None;
     }
     Some(source.chars().collect())
 }
 
-/// 기준선 원점에 더할 중심과 반지름. 문서·backend·설치 글꼴과 무관한 em 계약이다.
+/// 도형과 기준선 원점에 더할 중심·반폭·반높이. 문서·backend·설치 글꼴과 무관하다.
 pub(crate) fn ink(
     sources: Option<&[char]>,
     index: usize,
     style: &TextStyle,
-) -> Option<(f64, f64, f64, f64)> {
-    if sources?.get(index).copied()? != '\u{f09f}' {
-        return None;
-    }
-    let size = style.script_font_size(style.font_size);
+) -> Option<(InkShape, f64, f64, f64, f64)> {
+    let sources = sources?;
+    let source = *sources.get(index)?;
     let ratio = if style.ratio > 0.0 { style.ratio } else { 1.0 };
+    if super::layout::is_orphan_ideographic_variation_selector(sources, index) {
+        // 한컴 2020 Print 156793376 3쪽 F7(Haansoft Batang) glyph 0, UPEM 1024.
+        // 바깥 (154,9)..(870,725), 안쪽 (204,59)..(820,675). U+25A1의 폭과
+        // 잉크를 빌리지 않고 선택자의 원래 위치에서 .notdef 윤곽만 그린다.
+        let size = style.script_font_size(style.effective_font_size());
+        let emboldened = style.bold && style.text_paint.is_none() && style.outline_type == 0;
+        // 2 Tr 2.34 w / 117 Tf. 획은 바깥과 안쪽 양쪽 경계에 반씩 걸친다.
+        let stroke_radius = if emboldened {
+            super::HANCOM_FAUX_BOLD_STROKE_EM / 2.0
+        } else {
+            0.0
+        };
+        let outer = 358.0 / 1024.0 + stroke_radius;
+        let inner = 308.0 / 1024.0 - stroke_radius;
+        return Some((
+            InkShape::Frame {
+                inner: inner / outer,
+                emboldened,
+            },
+            size * ratio * (512.0 / 1024.0),
+            -size * (367.0 / 1024.0),
+            size * ratio * outer,
+            size * outer,
+        ));
+    }
+    if source == '•' && has_original_hft_bullet(style) {
+        // 한컴 2020 Print의 화학제품 표시 기준 91쪽 Type3 T11/T18은
+        // 같은 1em 원형 잉크를 쓰며, 굵게만 0.02em 외곽선을 더한다.
+        // 원점·장평은 문서에서 가져오고 전진폭은 기존 조판 결정에 맡긴다.
+        let size = style.script_font_size(style.effective_font_size());
+        let bold_radius = if style.bold { 10.0 } else { 0.0 };
+        return Some((
+            InkShape::Ellipse,
+            size * ratio * (501.375 / 1000.0),
+            -size * (348.0 / 1000.0),
+            size * ratio * ((185.625 + bold_radius) / 1000.0),
+            size * ((186.0 + bold_radius) / 1000.0),
+        ));
+    }
+    // (도형, 중심 x, 기준선 위 중심 높이, 반지름) — 원 프로그램의 2048 단위.
+    let (shape, center_x, center_y, radius) = match source {
+        '\u{f077}' => (InkShape::Diamond, 592.0, 740.0, 419.0),
+        '\u{f09f}' => (InkShape::Ellipse, 469.0, 740.0, 296.0),
+        // 윤곽 (173,148)..(1358,1332): 가로 반지름 592.5, 세로 592.
+        '\u{f06c}' => (InkShape::Ellipse, 765.5, 740.0, 592.5),
+        '\u{f0a7}' => (InkShape::Rectangle, 469.0, 740.0, 296.0),
+        // 안쪽 반지름 592 / 바깥 740.
+        '\u{f0a1}' => (
+            InkShape::Ring {
+                inner: 592.0 / 740.0,
+            },
+            913.0,
+            740.0,
+            740.0,
+        ),
+        // 안쪽 반폭 543 / 바깥 740.
+        '\u{f06f}' => (
+            InkShape::Frame {
+                inner: 543.0 / 740.0,
+                emboldened: false,
+            },
+            913.0,
+            740.0,
+            740.0,
+        ),
+        _ => return None,
+    };
+    let size = style.script_font_size(style.font_size);
     Some((
-        size * ratio * (469.0 / 2048.0),
-        -size * (740.0 / 2048.0),
-        size * ratio * (296.0 / 2048.0),
-        size * (296.0 / 2048.0),
+        shape,
+        size * ratio * (center_x / 2048.0),
+        -size * (center_y / 2048.0),
+        size * ratio * (radius / 2048.0),
+        size * (radius / 2048.0),
     ))
 }

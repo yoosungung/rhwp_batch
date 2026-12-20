@@ -52,6 +52,7 @@ use crate::serializer::hwpx::serialize_hwpx;
 use crate::serializer::SerializeError;
 
 mod export_cache;
+pub(crate) use export_cache::project_body_paragraphs as project_exported_body_line_caches;
 pub(crate) use export_cache::project_paragraphs as project_exported_line_caches;
 pub use export_cache::{diff_exported_hwp_documents, diff_exported_hwpx_documents};
 
@@ -772,16 +773,29 @@ fn is_hwpx_to_hwp_incomparable(d: &IrDifference) -> bool {
 ///
 /// [`Paragraph::remove_control_slot_like_hwpx_export`]: crate::model::paragraph::Paragraph::remove_control_slot_like_hwpx_export
 pub fn hwpx_export_expected_document(doc: &Document) -> Document {
+    let policy = HwpxExportNormalization {
+        legacy_symbols: doc.uses_legacy_body_symbols(),
+        native_hwpx_source: super::context::is_native_hwpx_source(doc),
+    };
     let mut expected = doc.clone();
     for section in &mut expected.sections {
         for para in &mut section.paragraphs {
-            normalize_paragraph_like_hwpx_export(para);
+            normalize_paragraph_like_hwpx_export(para, policy);
         }
     }
     expected
 }
 
-fn normalize_paragraph_like_hwpx_export(para: &mut crate::model::paragraph::Paragraph) {
+#[derive(Clone, Copy)]
+struct HwpxExportNormalization {
+    legacy_symbols: bool,
+    native_hwpx_source: bool,
+}
+
+fn normalize_paragraph_like_hwpx_export(
+    para: &mut crate::model::paragraph::Paragraph,
+    policy: HwpxExportNormalization,
+) {
     use crate::model::control::Control;
 
     for control in &mut para.controls {
@@ -790,13 +804,13 @@ fn normalize_paragraph_like_hwpx_export(para: &mut crate::model::paragraph::Para
                 for cell in &mut table.cells {
                     cell.paragraphs
                         .iter_mut()
-                        .for_each(normalize_paragraph_like_hwpx_export);
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
                 }
                 if let Some(caption) = &mut table.caption {
                     caption
                         .paragraphs
                         .iter_mut()
-                        .for_each(normalize_paragraph_like_hwpx_export);
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
                 }
             }
             Control::Picture(picture) => {
@@ -804,52 +818,88 @@ fn normalize_paragraph_like_hwpx_export(para: &mut crate::model::paragraph::Para
                     caption
                         .paragraphs
                         .iter_mut()
-                        .for_each(normalize_paragraph_like_hwpx_export);
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
                 }
             }
-            Control::Shape(shape) => {
-                if let Some(text_box) = shape_text_box_mut(shape) {
-                    text_box
-                        .paragraphs
-                        .iter_mut()
-                        .for_each(normalize_paragraph_like_hwpx_export);
-                }
-                if let Some(caption) = shape_caption_mut(shape) {
+            Control::Equation(eq) => {
+                if let Some(caption) = &mut eq.caption {
                     caption
                         .paragraphs
                         .iter_mut()
-                        .for_each(normalize_paragraph_like_hwpx_export);
+                        .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy));
                 }
             }
+            Control::Shape(shape) => normalize_shape_like_hwpx_export(shape, policy),
+            Control::Field(field) => field
+                .memo_paragraphs
+                .iter_mut()
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
             Control::Footnote(note) => note
                 .paragraphs
                 .iter_mut()
-                .for_each(normalize_paragraph_like_hwpx_export),
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
             Control::Endnote(note) => note
                 .paragraphs
                 .iter_mut()
-                .for_each(normalize_paragraph_like_hwpx_export),
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
             Control::Header(header) => header
                 .paragraphs
                 .iter_mut()
-                .for_each(normalize_paragraph_like_hwpx_export),
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
             Control::Footer(footer) => footer
                 .paragraphs
                 .iter_mut()
-                .for_each(normalize_paragraph_like_hwpx_export),
+                .for_each(|p| normalize_paragraph_like_hwpx_export(p, policy)),
             _ => {}
         }
     }
 
+    let collapsed =
+        super::section::hwpx_collapsed_page_number_pos_indices(para, policy.native_hwpx_source);
+    let symbols = super::body_symbols::BodySymbolExpansion::for_paragraph(
+        para,
+        policy.legacy_symbols,
+        &crate::storage::Unbounded,
+    )
+    .expect("unbounded symbol projection");
+    symbols.apply_to_expected(para);
+
     // 뒤에서부터 걷어내야 앞 컨트롤의 자리 좌표가 유지된다.
-    for index in super::section::hwpx_collapsed_page_number_pos_indices(para)
-        .into_iter()
-        .rev()
-    {
+    for index in collapsed.into_iter().rev() {
         para.remove_control_slot_like_hwpx_export(index);
     }
+    normalize_cell_line_tags(para);
     if super::section::line_segs_are_all_synthetic(&para.line_segs) {
         para.line_segs.clear();
+    }
+}
+
+fn normalize_cell_line_tags(para: &mut crate::model::paragraph::Paragraph) {
+    if super::section::publish_edited_cell_lines(para) {
+        for line in &mut para.line_segs {
+            line.tag &= !crate::model::paragraph::LineSeg::TAG_IMPLEMENTATION_PROPERTY;
+        }
+    }
+}
+
+fn normalize_shape_like_hwpx_export(
+    shape: &mut crate::model::shape::ShapeObject,
+    policy: HwpxExportNormalization,
+) {
+    if let Some(text_box) = shape_text_box_mut(shape) {
+        for para in &mut text_box.paragraphs {
+            normalize_paragraph_like_hwpx_export(para, policy);
+        }
+    }
+    if let Some(caption) = shape_caption_mut(shape) {
+        for para in &mut caption.paragraphs {
+            normalize_paragraph_like_hwpx_export(para, policy);
+        }
+    }
+    if let crate::model::shape::ShapeObject::Group(group) = shape {
+        for child in &mut group.children {
+            normalize_shape_like_hwpx_export(child, policy);
+        }
     }
 }
 
@@ -1406,6 +1456,15 @@ fn diff_paragraph_linesegs_with_axis(
                     }
                 }
             }
+            (Control::Equation(ea), Control::Equation(eb)) => {
+                if let (Some(ca), Some(cb)) = (&ea.caption, &eb.caption) {
+                    for (k, (qa, qb)) in ca.paragraphs.iter().zip(cb.paragraphs.iter()).enumerate()
+                    {
+                        let p = format!("{path}/ctrl[{ci}]eq.caption.p[{k}]");
+                        diff_paragraph_linesegs(out, section, paragraph, &p, qa, qb);
+                    }
+                }
+            }
             (Control::Shape(sa), Control::Shape(sb)) => {
                 let p = format!("{path}/ctrl[{ci}]shape");
                 diff_shape_linesegs(out, section, paragraph, &p, sa, sb);
@@ -1634,6 +1693,21 @@ fn diff_paragraph_char_shapes(
             // 수식 설명 비교 (#1392) — equation 은 본문 텍스트 비교 대상이 아니므로
             // description 만 동승.
             (Control::Equation(ea), Control::Equation(eb)) => {
+                if let Some(detail) = diff_table_caption(&ea.caption, &eb.caption) {
+                    diff.push(IrDifference::ObjectCaption {
+                        section,
+                        paragraph,
+                        path: format!("{path}/ctrl[{ci}]eq.caption"),
+                        detail,
+                    });
+                }
+                if let (Some(ca), Some(cb)) = (&ea.caption, &eb.caption) {
+                    for (k, (qa, qb)) in ca.paragraphs.iter().zip(cb.paragraphs.iter()).enumerate()
+                    {
+                        let p = format!("{path}/ctrl[{ci}]eq.caption.p[{k}]");
+                        diff_paragraph_char_shapes(diff, section, paragraph, &p, qa, qb);
+                    }
+                }
                 if let Some(detail) =
                     diff_object_comment(&ea.common.description, &eb.common.description)
                 {
@@ -2284,6 +2358,7 @@ mod tests {
 
         let mut a = doc_with_control(Control::Unknown(UnknownControl {
             ctrl_id: 0x1234_5678,
+            ..Default::default()
         }));
         a.sections[0].paragraphs[0].controls.push(picture_control());
         let b = doc_with_control(picture_control());

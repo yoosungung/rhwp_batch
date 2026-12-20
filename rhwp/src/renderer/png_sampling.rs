@@ -2,7 +2,7 @@
 // `rhWP` is a private ancillary, unsafe-to-copy chunk immediately after IHDR.
 // Raw BinData preservation keeps this contract through HWP/HWPX save/reopen;
 // ordinary images without the declaration retain the renderer's profile policy.
-fn declaration(data: &[u8]) -> Option<(u8, u8)> {
+pub(crate) fn declaration(data: &[u8]) -> Option<(u8, u8)> {
     // JPEG APP15도 같은 버전·값과 CRC를 갖는다. 압축 decoder는 이 부가
     // 표식을 무시하고, 출력 재생만 실제 색 확장의 재구성 계약을 소비한다.
     if data.starts_with(&[0xff, 0xd8, 0xff, 0xef, 0, 12]) && data.len() >= 16 {
@@ -18,7 +18,7 @@ fn declaration(data: &[u8]) -> Option<(u8, u8)> {
         || &data[..8] != b"\x89PNG\r\n\x1a\n"
         || data[8..16] != [0, 0, 0, 13, b'I', b'H', b'D', b'R']
         || data[33..41] != [0, 0, 0, 2, b'r', b'h', b'W', b'P']
-        || !matches!(data[41], 1 | 2 | 4 | 5 | 6)
+        || !matches!(data[41], 1 | 2 | 4 | 5 | 6 | 7 | 8)
         || data[42] > if data[41] == 6 { 2 } else { 1 }
     {
         return None;
@@ -83,16 +83,41 @@ pub(crate) fn mark_metafile_surface(data: &mut Vec<u8>, intermediate: bool) {
     data.splice(33..33, chunk);
 }
 
-/// 색과 이진 마스크가 별도로 표본화된 Print 2024 자원이다.
+/// 색과 이진 마스크를 따로 표본화하는 Print 자원이다.
 pub(crate) fn print_separate_alpha(data: &[u8]) -> bool {
-    declaration(data) == Some((5, 1))
+    matches!(declaration(data), Some((5 | 7, 1)))
+}
+
+pub(crate) fn print_alpha_device_bands(data: &[u8]) -> bool {
+    declaration(data) == Some((7, 1))
+}
+
+pub(crate) fn plain_rgb_bitmap(data: &[u8]) -> bool {
+    data.starts_with(b"BM") && data.get(28..34) == Some(&[24, 0, 0, 0, 0, 0])
+}
+
+pub(crate) fn plain_rgb_bitmap_crop_sampling(data: &[u8]) -> bool {
+    declaration(data) == Some((8, 1))
+}
+
+/// 브라우저 호환 PNG로 옮긴 뒤에도 잘린 원본의 24비트 BMP 표본 형식을 보존한다.
+pub(super) fn mark_plain_rgb_bitmap(data: &mut Vec<u8>) {
+    mark_png_flag(data, 8);
+}
+
+pub(crate) fn mark_print_alpha_device_bands(data: &mut Vec<u8>) {
+    mark_png_flag(data, 7);
 }
 
 pub(crate) fn mark_print_separate_alpha(data: &mut Vec<u8>) {
+    mark_png_flag(data, 5);
+}
+
+fn mark_png_flag(data: &mut Vec<u8>, kind: u8) {
     if data.len() < 33 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
         return;
     }
-    let mut chunk = [0, 0, 0, 2, b'r', b'h', b'W', b'P', 5, 1, 0, 0, 0, 0];
+    let mut chunk = [0, 0, 0, 2, b'r', b'h', b'W', b'P', kind, 1, 0, 0, 0, 0];
     let crc = crc32fast::hash(&chunk[4..10]);
     chunk[10..14].copy_from_slice(&crc.to_be_bytes());
     data.splice(33..33, chunk);

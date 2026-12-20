@@ -311,6 +311,34 @@ impl PartialEq for CharShape {
 
 impl Eq for CharShape {}
 
+impl CharShape {
+    /// HWP 5 표 27의 선 종류만 글자 선 모양으로 인정한다.
+    /// 한/글은 취소선이 없을 때도 사용 비트에 1, 모양에 15 등을 넣는다.
+    pub(crate) fn is_character_line_shape_id(shape: u8) -> bool {
+        shape <= 12
+    }
+
+    /// 기준 크기 스펙 상한(4096pt, HWPUNIT).
+    pub const MAX_BASE_SIZE: i32 = 409_600;
+
+    /// 조판이 쓰는 기준 크기(HWPUNIT).
+    ///
+    /// 스펙 범위(0pt~4096pt)를 벗어난 값은 0 으로 본다. 한/글 2020 은 `height="2000000000"`
+    /// 글자 모양을 쓴 문서에서 그 글자를 그리지 않고, 쪽 수는 원본과 같으며 다른 글줄은
+    /// 1pt 안에서만 움직인다(#10093). 범위 밖 값을 그대로 쓰면 글자 하나가 수천 km 높이가
+    /// 되어 조판이 끝나지 않거나 WASM32 에서 할당 크기가 넘친다.
+    ///
+    /// 조판·그리기·은닉 판정은 이 값을 쓰고, 편집·저장·보고는 저장값(`base_size`)을 그대로
+    /// 둔다 — 다시 저장해도 원본 값이 바뀌지 않는다.
+    pub fn layout_base_size(&self) -> i32 {
+        if (0..=Self::MAX_BASE_SIZE).contains(&self.base_size) {
+            self.base_size
+        } else {
+            0
+        }
+    }
+}
+
 /// 밑줄 종류
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
 pub enum UnderlineType {
@@ -318,6 +346,8 @@ pub enum UnderlineType {
     None,
     Bottom,
     Top,
+    /// HWPX hh:underline의 가운데 선. 독립 취소선과 따로 편집·저장한다.
+    Center,
 }
 
 /// 문단 머리 모양 종류 (attr1 bit 23~24)
@@ -382,6 +412,11 @@ pub struct ParaShape {
     /// 패키지 xmlVersion 1.4 이상에서 평문 여백이 물리 HWPUNIT인지 보존한다.
     /// 이전 버전은 저장값이 이미 공통 IR 단위이므로 직렬화에서도 절반으로 줄이지 않는다.
     pub hwpx_plain_para_margin_physical: bool,
+    /// 구판 자체 변환본의 저장 줄을 인증할 때만 쓰는 fallback 원본 값.
+    /// 현재 case의 단위를 덮어쓰지 않으며 직렬화·논리적 동등성에는 참여하지 않는다.
+    /// 순서는 왼쪽·오른쪽·들여쓰기이며 HWP 저장 단위와 단위 표지를 그대로 보존한다.
+    #[serde(skip)]
+    pub hwpx_default_horizontal_margins: Option<[i32; 3]>,
     /// [#1986] HWPX breakSetting@breakLatinWord 원문 보존
     /// (BREAK_WORD/KEEP_WORD/HYPHENATION). 파서 미수집 시 None → 직렬화 기본값
     /// KEEP_WORD. 값이 3가지라 attr1 비트 인코딩 대신 원문 보존으로 무손실 방출.
@@ -1000,6 +1035,9 @@ pub struct ShapeBorderLine {
     pub attr: u32,
     /// 아웃라인 스타일 (0: normal, 1: outer, 2: inner)
     pub outline_style: u8,
+    /// 선 투명도 (0=불투명 ~ 255=투명). HWP는 SHAPE_COMPONENT의 인스턴스 ID 다음 바이트,
+    /// HWPX는 `lineShape@alpha` 정수다(한컴 12.30의 개체 속성 > 투명도 설정).
+    pub alpha: u8,
 }
 
 /// 글자 모양 수정 사항 (None이면 해당 속성 변경 안 함)
@@ -1040,6 +1078,8 @@ pub struct CharShapeMods {
     pub engrave: Option<bool>,
     /// 언어별 개별 글꼴 ID (7개: 한글/영문/한자/일어/기타/기호/사용자)
     pub font_ids: Option<[u16; 7]>,
+    /// 변경하려는 언어 슬롯만 지정한다. None인 슬롯은 각 글자 모양의 기존 값을 유지한다.
+    pub font_slot_ids: Option<[Option<u16>; 7]>,
     /// 글꼴 이름 (`fontName`). 모양에 직접 적용하지 않고, `DocumentCore::resolve_font_name_mods` 가
     /// 적용 전에 문서 글꼴 목록에서 찾거나 등록해 `font_ids` 로 바꾼다.
     pub font_name: Option<String>,
@@ -1073,9 +1113,6 @@ impl CharShapeMods {
             } else {
                 UnderlineType::None
             };
-        }
-        if let Some(v) = self.strikethrough {
-            cs.strikethrough = v;
         }
         if let Some(id) = self.font_id {
             // 모든 언어에 동일한 글꼴 ID 적용
@@ -1158,6 +1195,13 @@ impl CharShapeMods {
         if let Some(ids) = self.font_ids {
             cs.font_ids = ids;
         }
+        if let Some(ids) = self.font_slot_ids {
+            for (target, value) in cs.font_ids.iter_mut().zip(ids) {
+                if let Some(id) = value {
+                    *target = id;
+                }
+            }
+        }
         if let Some(v) = self.border_fill_id {
             cs.border_fill_id = v;
         }
@@ -1169,6 +1213,13 @@ impl CharShapeMods {
         }
         if let Some(v) = self.strike_shape {
             cs.strike_shape = v;
+        }
+        if let Some(enabled) = self.strikethrough {
+            cs.strikethrough = enabled;
+            // 명시한 모양까지 적용한 뒤, 켠 취소선에 유효한 선이 없을 때만 실선으로 저장한다.
+            if enabled && !CharShape::is_character_line_shape_id(cs.strike_shape) {
+                cs.strike_shape = 0;
+            }
         }
         if let Some(v) = self.kerning {
             cs.kerning = v;
@@ -1214,12 +1265,22 @@ pub struct ParaShapeMods {
     pub border_ignore_margin: Option<bool>,
 }
 
+/// HWPX `breakLatinWord`의 라틴 줄나눔 단위를 HWP5 속성 비트 값으로 바꾼다.
+pub(crate) fn latin_break_unit_from_hwpx(value: &str) -> u32 {
+    match value {
+        "HYPHENATION" => 1,
+        "BREAK_WORD" => 2,
+        _ => 0,
+    }
+}
+
 impl ParaShapeMods {
     /// 기존 ParaShape에 수정사항을 적용한 새 ParaShape를 반환한다.
     pub fn apply_to(&self, base: &ParaShape) -> ParaShape {
         let mut ps = base.clone();
         // 수정된 ParaShape는 원본 바이트와 달라지므로 raw_data 무효화
         ps.raw_data = None;
+        ps.hwpx_default_horizontal_margins = None;
         if let Some(v) = self.alignment {
             ps.alignment = v;
         }
@@ -1289,6 +1350,15 @@ impl ParaShapeMods {
         }
         if let Some(v) = self.english_break_unit {
             ps.attr1 = (ps.attr1 & !(0x03 << 5)) | ((v as u32 & 0x03) << 5);
+            // HWPX 원문 `breakLatinWord`는 두 저장기가 attr1보다 앞세운다. 편집한 값으로 맞춘다.
+            if let Some(text) = ps.break_latin_word.as_mut() {
+                *text = match v & 0x03 {
+                    1 => "HYPHENATION",
+                    2 => "BREAK_WORD",
+                    _ => "KEEP_WORD",
+                }
+                .to_string();
+            }
         }
         if let Some(v) = self.korean_break_unit {
             ps.attr1 = (ps.attr1 & !(0x01 << 7)) | ((v as u32 & 0x01) << 7);

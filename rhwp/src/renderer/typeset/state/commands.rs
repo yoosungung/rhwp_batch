@@ -199,20 +199,38 @@ impl TypesetState {
         &mut self,
         picture: crate::renderer::typeset::DeferredStoredFrameControl,
     ) {
+        match self.defer_stored_frame_with_storage(picture, &crate::storage::Unbounded) {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
+    }
+
+    pub(in crate::renderer::typeset) fn defer_stored_frame_with_storage<
+        S: crate::storage::Storage,
+    >(
+        &mut self,
+        picture: crate::renderer::typeset::DeferredStoredFrameControl,
+        storage: &S,
+    ) -> Result<(), S::Error> {
         let data = &mut *self.data;
         if let Some(index) = picture.following_body_para_index {
-            data.deferred_source_frame_body_pages
-                .insert(index, picture.target_page.unwrap_or(data.pages.len() + 2));
+            storage.insert_map(
+                &mut data.deferred_source_frame_body_pages,
+                index,
+                picture.target_page.unwrap_or(data.pages.len() + 2),
+            )?;
         }
         if matches!(
             picture.kind,
             super::super::DeferredStoredFrameKind::AbsoluteShape
         ) {
             // 원래 호스트에 도달하기 전 쪽 시작에서 이미 소유한 개체다.
-            data.page_tail_spilled_floats
-                .insert((picture.para_index, picture.control_index));
+            storage.insert_set(
+                &mut data.page_tail_spilled_floats,
+                (picture.para_index, picture.control_index),
+            )?;
         }
-        data.deferred_next_page_stored_frames.push(picture);
+        storage.push(&mut data.deferred_next_page_stored_frames, picture)
     }
     /// 첫 쪽의 인증된 시작 밴드를 측정 커서에 설정한다.
     pub(in crate::renderer::typeset) fn initialize_stored_column_band(&mut self, band: f64) {
@@ -352,9 +370,32 @@ impl TypesetState {
     pub(in crate::renderer::typeset) fn mark_pre_emitted_host(&mut self, index: usize) {
         self.data.pre_emitted_host_paras.insert(index);
     }
+    /// 저장 되감김 앞 줄만 이월 전 쪽에 낸 호스트의 남은 줄 범위를 기록한다(#9698).
+    pub(in crate::renderer::typeset) fn record_pre_emitted_host_tail(
+        &mut self,
+        index: usize,
+        lines: (usize, usize),
+    ) {
+        self.data.pre_emitted_host_tails.insert(index, lines);
+    }
+    /// 이월한 표를 놓은 뒤 낼 호스트의 남은 줄 범위를 꺼낸다(#9698).
+    pub(in crate::renderer::typeset) fn take_pre_emitted_host_tail(
+        &mut self,
+        index: usize,
+    ) -> Option<(usize, usize)> {
+        self.data.pre_emitted_host_tails.remove(&index)
+    }
     /// 같은 호출이 이 쪽에 낸 호스트 글줄을 거둘 때 그 기록을 함께 지운다(#8652).
     pub(in crate::renderer::typeset) fn retract_pre_emitted_host(&mut self, index: usize) {
         self.data.pre_emitted_host_paras.remove(&index);
+        self.data.pre_emitted_host_tails.remove(&index);
+        self.data.pre_emitted_host_heights.remove(&index);
+        self.data.pre_emitted_host_content_heights.remove(&index);
+    }
+    /// [#9060] 호스트 글줄은 앞 쪽에 남고 표만 다음 쪽으로 넘어갈 때, 그 글줄 높이는 표 쪽의
+    /// 오프셋 감액(#2015)·쪽 경계 오프셋 소진(#6143) 판정 근거가 아니다. 선방출 표시는 남겨
+    /// 같은 글줄을 다시 내지 않게 하고 높이 기록만 지운다.
+    pub(in crate::renderer::typeset) fn forget_pre_emitted_host_height(&mut self, index: usize) {
         self.data.pre_emitted_host_heights.remove(&index);
         self.data.pre_emitted_host_content_heights.remove(&index);
     }
@@ -533,6 +574,22 @@ impl TypesetState {
         Ok(())
     }
 
+    /// 전폭으로 돌아온 빈 줄은 fit에서 쓴 높이·간격을 지키고, 예전 어울림 차선을 해제한다.
+    pub(in crate::renderer::typeset) fn record_square_blank_body_row<S: crate::storage::Storage>(
+        &mut self,
+        index: usize,
+        composed: &crate::renderer::composer::ComposedParagraph,
+        body_box: std::ops::Range<i32>,
+        storage: &S,
+    ) -> Result<(), S::Error> {
+        let mut body_row = crate::storage::try_clone(composed, storage)?;
+        body_row.lines[0].column_start = body_box.start;
+        body_row.lines[0].segment_width = body_box.end - body_box.start;
+        storage.insert_map(&mut self.data.computed_paragraphs, index, body_row)?;
+        self.data.current_column_wrap_anchors.remove(&index);
+        Ok(())
+    }
+
     pub(in crate::renderer::typeset) fn discard_pending_paragraph_origins(&mut self) {
         self.data.pending_paragraph_origins.clear();
     }
@@ -627,8 +684,13 @@ impl TypesetState {
     ) {
         self.data.behind_float_table_para = value;
     }
-    pub(in crate::renderer::typeset) fn reserve_body_wide_top(&mut self, value: f64) {
+    pub(in crate::renderer::typeset) fn reserve_body_wide_top(
+        &mut self,
+        value: f64,
+        stored_square: bool,
+    ) {
         self.data.pending_body_wide_top_reserve = value;
+        self.data.stored_square_section_flow |= stored_square;
     }
     pub(in crate::renderer::typeset) fn defer_host_line(&mut self, value: Option<usize>) {
         self.data.defer_host_line_item_para = value;
@@ -653,6 +715,11 @@ impl TypesetState {
         self.data.wrap_around_sw = -1;
         self.data.wrap_around_any_seg = false;
         self.data.wrap_around_derived_band = false;
+        self.data.wrap_around_stored_flow = false;
+    }
+    /// 표 배치가 host 줄만 전진시켰다. 이 host 가 여는 밴드 옆의 문단은 흡수하지 않는다.
+    pub(in crate::renderer::typeset) fn record_stored_flow_wrap_host(&mut self, para_index: usize) {
+        self.data.stored_flow_wrap_host = Some(para_index);
     }
     pub(in crate::renderer::typeset) fn arm_control_wrap(
         &mut self,
@@ -666,6 +733,7 @@ impl TypesetState {
         self.data.wrap_around_table_para = para_index;
         self.data.wrap_around_any_seg = any_segment;
         self.data.wrap_around_derived_band = false;
+        self.data.wrap_around_stored_flow = self.data.stored_flow_wrap_host == Some(para_index);
     }
     pub(in crate::renderer::typeset) fn protect_current_ladder_floor(&mut self) {
         self.data.ladder_band_floor = self.data.ladder_band_floor.max(self.data.current_height);
@@ -947,11 +1015,16 @@ impl TypesetState {
         empty_float: bool,
         plain_text: bool,
         lane_probe: Option<crate::renderer::float_placement::StoredLineLaneProbe>,
+        prev_end_vpos: Option<i32>,
     ) {
         self.data.next_para_first_stored_vpos = vpos;
+        self.data.prev_para_stored_end_vpos = prev_end_vpos;
         self.data.next_para_lane_probe = lane_probe;
         self.data.next_para_is_empty_float_table_anchor = empty_float;
         self.data.next_para_is_plain_text = plain_text;
+    }
+    pub(in crate::renderer::typeset) fn observe_stored_empty_line_ladder(&mut self, keeps: bool) {
+        self.data.stored_ladder_keeps_empty_line = keeps;
     }
     pub(in crate::renderer::typeset) fn enter_column_definition(&mut self, count: u16) {
         self.data.col_count = count;
@@ -1005,9 +1078,21 @@ impl TypesetState {
         &mut self,
         consumed: f64,
         exclusion: f64,
+        band_bottom: f64,
     ) {
         self.data.bottom_fixed_consumed_flow += consumed;
         self.data.current_bottom_fixed_exclusion = exclusion;
+        self.data.current_bottom_fixed_band_bottom =
+            self.data.current_bottom_fixed_band_bottom.max(band_bottom);
+    }
+    /// 흐름이 하단 고정 표 띠 아래로 내려왔으면 그 아래 본문은 배타 영역이 아니다.
+    pub(in crate::renderer::typeset) fn release_bottom_fixed_exclusion_below_band(&mut self) {
+        if self.data.current_bottom_fixed_exclusion > 0.0
+            && self.data.current_bottom_fixed_band_bottom > 0.0
+            && self.data.current_height >= self.data.current_bottom_fixed_band_bottom - 0.5
+        {
+            self.data.current_bottom_fixed_exclusion = 0.0;
+        }
     }
     pub(in crate::renderer::typeset) fn prepend_endnotes(
         &mut self,
@@ -1064,38 +1149,42 @@ impl TypesetState {
             }
         }
     }
-    pub(in crate::renderer::typeset) fn attach_pending_behind_absorptions(&mut self) {
-        for wrap_para in std::mem::take(&mut self.data.behind_pending_absorbs) {
-            let anchor = wrap_para.table_para_index;
-            let is_first_fragment = |it: &PageItem| match it {
-                PageItem::Table { para_index, .. } => *para_index == anchor,
-                PageItem::PartialTable {
+    pub(in crate::renderer::typeset) fn behind_anchor_column(
+        page: &super::PageContent,
+        anchor: usize,
+    ) -> Option<usize> {
+        page.column_contents.iter().position(|col| {
+            col.items.iter().any(|item| match item {
+                PageItem::Table { para_index, .. }
+                | PageItem::PartialTable {
                     para_index,
-                    is_continuation,
+                    is_continuation: false,
                     ..
-                } => *para_index == anchor && !*is_continuation,
+                } => *para_index == anchor,
                 _ => false,
-            };
-            let mut attached = false;
-            'outer: for page in self.data.pages.iter_mut() {
-                for col in page.column_contents.iter_mut() {
-                    if col.items.iter().any(is_first_fragment) {
-                        col.wrap_around_paras.push(wrap_para.clone());
-                        attached = true;
-                        break 'outer;
-                    }
-                }
-            }
-            if !attached {
-                // anchor 미발견(예: 표가 배치 제외) — 마지막 단에 부착해 문단 누락 방지
-                if let Some(col) = self
-                    .data
-                    .pages
-                    .last_mut()
-                    .and_then(|p| p.column_contents.last_mut())
-                {
-                    col.wrap_around_paras.push(wrap_para);
-                }
+            })
+        })
+    }
+
+    /// Attach to the anchored first fragment, including previews of settled
+    /// pages. The last-column fallback belongs only to the completed section.
+    pub(in crate::renderer::typeset) fn behind_anchor_in_pages(
+        pages: &mut [super::PageContent],
+        anchor: usize,
+    ) -> Option<&mut crate::renderer::pagination::ColumnContent> {
+        pages.iter_mut().find_map(|page| {
+            let col = Self::behind_anchor_column(page, anchor)?;
+            page.column_contents.get_mut(col)
+        })
+    }
+
+    pub(in crate::renderer::typeset) fn attach_pending_behind_absorptions(&mut self) {
+        for wrap in std::mem::take(&mut self.data.behind_pending_absorbs) {
+            let pages = &mut self.data.pages;
+            if let Some(col) = Self::behind_anchor_in_pages(pages, wrap.table_para_index) {
+                col.wrap_around_paras.push(wrap);
+            } else if let Some(col) = pages.last_mut().and_then(|p| p.column_contents.last_mut()) {
+                col.wrap_around_paras.push(wrap);
             }
         }
     }
@@ -1111,7 +1200,7 @@ impl TypesetState {
             pre_emitted_host_heights: data.pre_emitted_host_heights,
             pre_emitted_host_content_heights: data.pre_emitted_host_content_heights,
             endnotes: data.endnotes,
-            endnote_paragraphs: data.endnote_paragraphs,
+            endnote_paragraphs: data.endnote_paragraphs.into_vec(),
             endnote_para_sources: data.endnote_para_sources,
             endnote_measured_tables: data.endnote_measured_tables,
             endnote_between_notes_hu: data.endnote_between_notes_hu,
@@ -1157,7 +1246,12 @@ impl TypesetState {
         if spacing == 0 || !self.owns_endnote_tail(paragraph_index, paragraph.line_segs.len()) {
             return 0;
         }
-        if let Some(line) = self.data.endnote_paragraphs[index].line_segs.last_mut() {
+        if let Some(line) = self
+            .data
+            .endnote_paragraphs
+            .get_mut(index)
+            .and_then(|paragraph| paragraph.line_segs.last_mut())
+        {
             line.line_spacing = 0;
         }
         self.data.current_height -= crate::renderer::hwpunit_to_px(spacing, dpi);

@@ -39,6 +39,14 @@ pub(crate) fn glyph_fit_positions<'a>(
     layout_positions: Option<&[f64]>,
     char_positions: &'a [f64],
 ) -> std::borrow::Cow<'a, [f64]> {
+    if style.cell_advance_scale.is_some() {
+        let mut natural = style.clone();
+        natural.cell_advance_scale = None;
+        let positions = layout::compute_char_positions(replay_text, &natural);
+        return Cow::Owned(
+            glyph_fit_positions(replay_text, &natural, None, &positions).into_owned(),
+        );
+    }
     let positive_source_tracking = has_positive_source_tracking(style);
     let intrinsic = intrinsic_style(style);
     let style = intrinsic.as_ref();
@@ -120,6 +128,88 @@ pub(crate) fn terminal_underline_positions(
     Some(positions)
 }
 
+/// 원본 HFT의 좁은 따옴표는 원래 잉크의 왼쪽 베어링을 가진다.
+/// 더 넓은 대체 프로그램을 그릴 때 외곽과 다음 글자의 원점을 각각 보존한다.
+///
+/// - 한양중고딕: 한컴 2020 독립 문자표의 1,000단위 글리프 경계에서 여는 글자는 71,
+///   닫는 글자는 60이다(#8697).
+/// - 한양신명조: 한컴 2024 Print(`pdf/issue8481/1051000-201000050_mode4_final_report-2024.pdf`
+///   415쪽)가 작은따옴표를 그린 전체 임베드 프로그램의 `glyf` 경계는 1,024단위에서
+///   여는 글자 108, 닫는 글자 97이고 원점은 원본 0.23em 칸에 놓인다(#10081).
+///   큰따옴표는 독립 기준이 없어 대상이 아니다.
+pub(crate) fn hft_quote_ink_offset(
+    style: &TextStyle,
+    cluster: &str,
+    measure: impl FnOnce(f64) -> Option<(f64, f64)>,
+) -> Option<f64> {
+    if !style.source_font_is_hft || style.bold || style.italic || style.natural_program_metrics {
+        return None;
+    }
+    let character = cluster.chars().next()?;
+    let (size, _) = style.script_draw_metrics(style.effective_font_size(), 0.0);
+    let em = size * style.ratio_draw_params(1.0).1;
+    let (bearing_em, cell_em) = if style.metric_font_family.as_deref() == Some("한양중고딕 (HFT)")
+    {
+        let bearing = match cluster {
+            "‘" | "“" => 71.0,
+            "’" | "”" => 60.0,
+            _ => return None,
+        };
+        let source =
+            super::font_metrics_data::find_metric("한양중고딕 (HFT)", false, false)?.metric;
+        let width = f64::from(source.get_width(character)?);
+        (bearing / 1000.0, width / f64::from(source.em_size))
+    } else {
+        // 측정이 원본 전진을 읽는 선언 face 와 같은 출처를 쓴다.
+        let source = style
+            .original_glyph_metric_family
+            .as_deref()
+            .map(String::as_str)
+            .or(style.metric_font_family.as_deref())
+            .unwrap_or(&style.font_family);
+        if !matches!(source, "한양신명조" | "한양신명조 (HFT)") {
+            return None;
+        }
+        let bearing = match cluster {
+            "‘" => 108.0,
+            "’" => 97.0,
+            _ => return None,
+        };
+        let cell = super::font_metrics_data::declared_original_glyph_advance_em(
+            "한양신명조",
+            false,
+            false,
+            character,
+        )?;
+        (bearing / 1024.0, cell)
+    };
+    let (physical_advance, physical_bearing) = measure(em)?;
+    (physical_advance.is_finite()
+        && physical_advance > em * cell_em
+        && physical_bearing.is_finite())
+    .then_some(em * bearing_em - physical_bearing)
+}
+
+/// 단독 결합 네모(U+20DE)는 전진 없이 제 원점 왼쪽의 반각 칸을 둘러싼다.
+/// 한/글 2020 Print(1490000-200800034 베트남 노동 보고서 66쪽, 12pt)의 1,200dpi
+/// 외곽은 원점 기준 -6.90pt..+1.02pt, 중심 -0.245em이다. 표시 글꼴의 윤곽은
+/// 늘리거나 누르지 않고 그 중심에만 맞춘다.
+pub(crate) fn standalone_enclosing_square_ink_offset(
+    style: &TextStyle,
+    cluster: &str,
+    ink: Option<(f64, f64)>,
+) -> Option<f64> {
+    const SOURCE_INK_CENTER_EM: f64 = -0.245;
+    if cluster != "\u{20DE}" {
+        return None;
+    }
+    let (left, width) = ink?;
+    let (size, _) = style.script_draw_metrics(style.effective_font_size(), 0.0);
+    let em = size * style.ratio_draw_params(1.0).1;
+    (left.is_finite() && width.is_finite() && width > 0.0 && em.is_finite())
+        .then(|| em * SOURCE_INK_CENTER_EM - (left + width / 2.0))
+}
+
 /// Canvas 폰트의 glyph를 레이아웃 advance 칸에 놓을 `(가로 배율, x 이동)`을 계산한다.
 ///
 /// 양수 문자 간격은 다음 cluster의 시작 위치를 바꾸는 값이므로 glyph 폭 맞춤과
@@ -142,9 +232,16 @@ pub(crate) fn canvas_cluster_fit(
     cluster: &str,
     layout_cluster_advance: f64,
     visual_width: f64,
-    ink_width: Option<f64>,
+    ink: Option<(f64, f64)>,
     pin_ascii_advance: bool,
 ) -> Option<(f64, f64)> {
+    if let Some(dx) = hft_quote_ink_offset(style, cluster, |_| Some((visual_width, ink?.0))) {
+        return Some((1.0, dx));
+    }
+    if let Some(dx) = standalone_enclosing_square_ink_offset(style, cluster, ink) {
+        return Some((1.0, dx));
+    }
+    let ink_width = ink.map(|(_, width)| width);
     // 원 HFT의 중심 막대와 표시용 glyph의 자연 전진은 서로 다른 소유다.
     // 좁은 표시 glyph는 원래 모양 그대로 원본 em 칸 가운데에 놓는다.
     // 자간·배분 간격은 뒤 원점만 옮기며 이 intrinsic 칸의 중심을 바꾸지 않는다.
@@ -162,7 +259,15 @@ pub(crate) fn canvas_cluster_fit(
                 style.bold,
                 style.italic,
                 character,
-            ) {
+            )
+            .or_else(|| {
+                super::font_metrics_data::declared_original_centered_glyph_advance_em(
+                    source,
+                    style.bold,
+                    style.italic,
+                    character,
+                )
+            }) {
                 let (size, _) = style.script_draw_metrics(style.effective_font_size(), 0.0);
                 let advance = size * style.ratio_draw_params(1.0).1 * em;
                 if advance.is_finite()
